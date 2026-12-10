@@ -9,17 +9,20 @@ repository.workspace = true
 [dependencies]
 ds-core = { path = "../ds-core" }
 # ant wire crates (freedom-hq/ant, formerly solardev-xyz/ant), pinned to
-# the v0.5.77 release commit so builds — CI included — are reproducible
+# the v0.5.81 release commit so builds — CI included — are reproducible
 # without a sibling checkout. Bump deliberately: re-run the test suite
 # and a settled live probe on every bump (settlement code moves fast
 # upstream). For local hacking on ant, use a `[patch]` override in a
 # local, uncommitted cargo config — never commit a fork.
+# Since ant v0.5.80 the inbound pseudosettle and swap listeners take an
+# `InboundGuard` that only ant's own swarm loop can build (its `sinks`
+# module is private), so those two sinks are ours (direct.rs).
 # M1: manifest/joiner layer + chunk validation (bee-API fallback path).
 # M2 adds ant-p2p (handshake/retrieval/settlement wire) and ant-chain.
-ant-chain = { git = "https://github.com/freedom-hq/ant", rev = "3781b588dff9e1952c97aa44fa302759cf34ad56", features = ["chain-rpc"] }
-ant-crypto = { git = "https://github.com/freedom-hq/ant", rev = "3781b588dff9e1952c97aa44fa302759cf34ad56" }
-ant-p2p = { git = "https://github.com/freedom-hq/ant", rev = "3781b588dff9e1952c97aa44fa302759cf34ad56" }
-ant-retrieval = { git = "https://github.com/freedom-hq/ant", rev = "3781b588dff9e1952c97aa44fa302759cf34ad56" }
+ant-chain = { git = "https://github.com/freedom-hq/ant", rev = "dc2d087c66e80678c069dcb01292915a388035c4", features = ["chain-rpc"] }
+ant-crypto = { git = "https://github.com/freedom-hq/ant", rev = "dc2d087c66e80678c069dcb01292915a388035c4" }
+ant-p2p = { git = "https://github.com/freedom-hq/ant", rev = "dc2d087c66e80678c069dcb01292915a388035c4" }
+ant-retrieval = { git = "https://github.com/freedom-hq/ant", rev = "dc2d087c66e80678c069dcb01292915a388035c4" }
 anyhow = "1"
 async-trait = "0.1.89"
 base64 = "0.22.1"

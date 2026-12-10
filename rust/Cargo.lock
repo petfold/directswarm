@@ -115,8 +115,8 @@ dependencies = [
 
 [[package]]
 name = "ant-chain"
-version = "0.5.77"
-source = "git+https://github.com/freedom-hq/ant?rev=3781b588dff9e1952c97aa44fa302759cf34ad56#3781b588dff9e1952c97aa44fa302759cf34ad56"
+version = "0.5.81"
+source = "git+https://github.com/freedom-hq/ant?rev=dc2d087c66e80678c069dcb01292915a388035c4#dc2d087c66e80678c069dcb01292915a388035c4"
 dependencies = [
  "ant-crypto",
  "getrandom 0.3.4",
@@ -135,10 +135,11 @@ dependencies = [
 
 [[package]]
 name = "ant-control"
-version = "0.5.77"
-source = "git+https://github.com/freedom-hq/ant?rev=3781b588dff9e1952c97aa44fa302759cf34ad56#3781b588dff9e1952c97aa44fa302759cf34ad56"
+version = "0.5.81"
+source = "git+https://github.com/freedom-hq/ant?rev=dc2d087c66e80678c069dcb01292915a388035c4#dc2d087c66e80678c069dcb01292915a388035c4"
 dependencies = [
  "hex",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -148,8 +149,8 @@ dependencies = [
 
 [[package]]
 name = "ant-crypto"
-version = "0.5.77"
-source = "git+https://github.com/freedom-hq/ant?rev=3781b588dff9e1952c97aa44fa302759cf34ad56#3781b588dff9e1952c97aa44fa302759cf34ad56"
+version = "0.5.81"
+source = "git+https://github.com/freedom-hq/ant?rev=dc2d087c66e80678c069dcb01292915a388035c4#dc2d087c66e80678c069dcb01292915a388035c4"
 dependencies = [
  "getrandom 0.3.4",
  "k256",
@@ -159,8 +160,8 @@ dependencies = [
 
 [[package]]
 name = "ant-p2p"
-version = "0.5.77"
-source = "git+https://github.com/freedom-hq/ant?rev=3781b588dff9e1952c97aa44fa302759cf34ad56#3781b588dff9e1952c97aa44fa302759cf34ad56"
+version = "0.5.81"
+source = "git+https://github.com/freedom-hq/ant?rev=dc2d087c66e80678c069dcb01292915a388035c4#dc2d087c66e80678c069dcb01292915a388035c4"
 dependencies = [
  "ant-chain",
  "ant-control",
@@ -189,8 +190,8 @@ dependencies = [
 
 [[package]]
 name = "ant-postage"
-version = "0.5.77"
-source = "git+https://github.com/freedom-hq/ant?rev=3781b588dff9e1952c97aa44fa302759cf34ad56#3781b588dff9e1952c97aa44fa302759cf34ad56"
+version = "0.5.81"
+source = "git+https://github.com/freedom-hq/ant?rev=dc2d087c66e80678c069dcb01292915a388035c4#dc2d087c66e80678c069dcb01292915a388035c4"
 dependencies = [
  "ant-crypto",
  "fs4",
@@ -198,12 +199,13 @@ dependencies = [
  "k256",
  "sha3 0.10.9",
  "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]
 name = "ant-retrieval"
-version = "0.5.77"
-source = "git+https://github.com/freedom-hq/ant?rev=3781b588dff9e1952c97aa44fa302759cf34ad56#3781b588dff9e1952c97aa44fa302759cf34ad56"
+version = "0.5.81"
+source = "git+https://github.com/freedom-hq/ant?rev=dc2d087c66e80678c069dcb01292915a388035c4#dc2d087c66e80678c069dcb01292915a388035c4"
 dependencies = [
  "ant-crypto",
  "ant-postage",
@@ -220,12 +222,15 @@ dependencies = [
  "prost 0.13.5",
  "reed-solomon-erasure",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "unsigned-varint 0.8.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -1505,7 +1510,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -3090,7 +3095,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "webpki-roots",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -3221,9 +3226,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.43"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0283386ce02abc0151e1761d08802dfe86c173b0b494af5cbc086574e453da06"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "once_cell",
  "ring",
@@ -3376,6 +3381,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -3762,6 +3778,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3887,6 +3919,24 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
+ "sha1",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "typenum"
@@ -4094,6 +4144,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

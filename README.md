@@ -127,7 +127,9 @@ reference implementation and measurement harness.
   deterministic payloads are the benchmark vocabulary here too.
 - **ant** (freedom-hq/ant, formerly solardev-xyz/ant) — a Rust Swarm
   light node speaking the Bee p2p stack; directswarm's implementation
-  substrate (its wire crates are path dependencies of `rust/ds-net`).
+  substrate (its wire crates are compiled into `rust/ds-net` as git
+  dependencies pinned to a release commit; ant never runs as a node
+  here).
 - **swarmfs** — fsspec access layer; a working directswarm becomes its
   fast read path.
 - **bee** (ethersphere/bee, checked out at `../bee`) — Go reference

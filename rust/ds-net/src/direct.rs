@@ -590,6 +590,7 @@ pub(crate) async fn handshake_with_fallback_raw(
             Vec::new(),
             false, // honest light node — Phase 0 proved cheques land from light strangers
             version,
+            None, // we keep no BZZ records, so nothing to hold a replayed one against
         )
         .await
         {
@@ -628,8 +629,8 @@ pub(crate) fn mount_sinks(
     tokio::spawn(run_pricing_sink(pricing, threshold_tx));
     tokio::spawn(run_drain_sink(hive_v2, 64 * 1024));
     tokio::spawn(run_drain_sink(hive_v1, 64 * 1024));
-    tokio::spawn(ant_p2p::pseudosettle::run_inbound(pseudosettle));
-    tokio::spawn(ant_p2p::swap::drain_inbound_unconfigured(swap));
+    tokio::spawn(run_pseudosettle_sink(pseudosettle));
+    tokio::spawn(run_drain_sink(swap, SWAP_CHEQUE_MAX));
     Ok(())
 }
 
@@ -699,6 +700,81 @@ pub(crate) async fn run_drain_sink(mut incoming: IncomingStreams, max: usize) {
             }
         });
     }
+}
+
+/// Cap on an inbound swap `EmitCheque` frame (ant's `EMIT_CHEQUE_MAX`).
+/// Bee would send one only if it owed us, and we never serve: the swap
+/// sink is [`run_drain_sink`] with this cap. That is the exchange of
+/// ant's `swap::drain_inbound_unconfigured`: read the headers, answer
+/// empty ones, read the cheque and ignore it. (Bee gives up before the
+/// cheque anyway: empty headers carry no exchange rate.) Ours then
+/// waits for bee's close instead of dropping the stream, within 30 s
+/// where ant allowed 15.
+pub(crate) const SWAP_CHEQUE_MAX: usize = 4 * 1024;
+
+/// Bee's `pseudosettle.proto::PaymentAck { bytes Amount = 1; int64
+/// Timestamp = 2 }`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct PaymentAckPb {
+    #[prost(bytes = "vec", tag = "1")]
+    amount: Vec<u8>,
+    #[prost(int64, tag = "2")]
+    timestamp: i64,
+}
+
+/// Inbound pseudosettle: bee refreshing a debt it believes it owes us.
+/// We never serve, so there is nothing to credit: read the `Payment` so
+/// bee's writer unblocks, then ack ZERO with our timestamp. Bee reads
+/// that as "took none of it", closes the attempt and moves on without
+/// flagging us.
+///
+/// This is ant's `pseudosettle::run_inbound`, step for step. It lives
+/// here since ant v0.5.80: from that release ant's inbound pseudosettle
+/// and swap listeners take an `InboundGuard` (a handshake gate plus task
+/// caps) that only ant's own swarm loop can build, because its `sinks`
+/// module is private. Ours stay ungated, as ant's were up to v0.5.79:
+/// every connection here is one we dialed and handshake at once, these
+/// sinks serve nothing, and each stream is bounded by a timeout.
+pub(crate) async fn run_pseudosettle_sink(mut incoming: IncomingStreams) {
+    while let Some((peer_id, mut stream)) = incoming.next().await {
+        tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(15), ack_zero_payment(&mut stream)).await
+            {
+                Ok(Ok(())) => tracing::trace!(%peer_id, "inbound pseudosettle acked with zero"),
+                Ok(Err(err)) => tracing::debug!(%peer_id, "pseudosettle sink: {err}"),
+                Err(_) => tracing::warn!(%peer_id, "pseudosettle sink timed out after 15s"),
+            }
+        });
+    }
+}
+
+async fn ack_zero_payment<S>(stream: &mut S) -> std::io::Result<()>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    // Headers preamble: the listener reads first, then answers empty.
+    let _their_headers = read_delimited(stream, 8 * 1024).await?;
+    stream.write_all(&[0u8]).await?;
+    stream.flush().await?;
+    let _payment = read_delimited(stream, 256).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    stream.write_all(&zero_payment_ack(now)).await?;
+    stream.flush().await?;
+    let _ = stream.close().await;
+    Ok(())
+}
+
+/// Length-delimited `PaymentAck` with a zero amount (proto3 leaves the
+/// empty `Amount` off the wire, as bee's and ant's encoders do).
+fn zero_payment_ack(timestamp: i64) -> Vec<u8> {
+    use prost::Message as _;
+    PaymentAckPb {
+        amount: Vec::new(),
+        timestamp,
+    }
+    .encode_length_delimited_to_vec()
 }
 
 /// Parse bee's `AnnouncePaymentThreshold { bytes PaymentThreshold = 1 }`
@@ -1201,6 +1277,108 @@ mod tests {
         ] {
             assert!(!ok(bad), "{bad} must not be adopted");
         }
+    }
+
+    /// The ack our pseudosettle sink sends is bee's `PaymentAck` with a
+    /// zero amount: proto3 leaves the empty `Amount` (field 1) off the
+    /// wire, so the message is the `Timestamp` varint (field 2) alone.
+    #[test]
+    fn zero_payment_ack_is_bees_shape() {
+        use prost::Message as _;
+        let frame = zero_payment_ack(1_700_000_000);
+        let mut message = vec![0x10];
+        encode_varint(1_700_000_000, &mut message);
+        let mut expected = Vec::new();
+        encode_varint(message.len() as u64, &mut expected);
+        expected.extend_from_slice(&message);
+        assert_eq!(frame, expected);
+
+        let ack = PaymentAckPb::decode_length_delimited(frame.as_slice()).unwrap();
+        assert_eq!(ack.amount, Vec::<u8>::new(), "zero amount: took none of it");
+        assert_eq!(ack.timestamp, 1_700_000_000);
+    }
+
+    /// One end of a stream for sink tests: reads come from `rx`, writes
+    /// pile up in `tx`.
+    struct Wire {
+        rx: futures::io::Cursor<Vec<u8>>,
+        tx: Vec<u8>,
+    }
+
+    impl futures::AsyncRead for Wire {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.rx).poll_read(cx, buf)
+        }
+    }
+
+    impl futures::AsyncWrite for Wire {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.tx.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The inbound pseudosettle exchange as bee's dialer drives it: its
+    /// (empty) headers, then `Payment { Amount }`. We answer with empty
+    /// headers and a zero `PaymentAck` stamped with our clock, and
+    /// nothing else.
+    #[tokio::test]
+    async fn pseudosettle_sink_acks_zero_to_a_payment() {
+        use prost::Message as _;
+        // Empty headers, then Payment { Amount = 0x0186a0 } (100,000).
+        let dialer = vec![0x00, 0x05, 0x0a, 0x03, 0x01, 0x86, 0xa0];
+        let mut wire = Wire {
+            rx: futures::io::Cursor::new(dialer),
+            tx: Vec::new(),
+        };
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        ack_zero_payment(&mut wire).await.unwrap();
+
+        let (headers, ack) = wire.tx.split_first().unwrap();
+        assert_eq!(*headers, 0x00, "empty response headers come first");
+        let ack = PaymentAckPb::decode_length_delimited(ack).unwrap();
+        assert_eq!(ack.amount, Vec::<u8>::new(), "zero amount: took none of it");
+        let stamped = u64::try_from(ack.timestamp).unwrap();
+        assert!(
+            (before..=before + 5).contains(&stamped),
+            "{stamped} vs {before}"
+        );
+    }
+
+    /// A stream that ends before the `Payment` gets no ack at all.
+    #[tokio::test]
+    async fn pseudosettle_sink_sends_no_ack_without_a_payment() {
+        let mut wire = Wire {
+            rx: futures::io::Cursor::new(vec![0x00]),
+            tx: Vec::new(),
+        };
+        assert!(ack_zero_payment(&mut wire).await.is_err());
+        assert_eq!(wire.tx, [0x00], "only the headers went out");
     }
 
     #[test]

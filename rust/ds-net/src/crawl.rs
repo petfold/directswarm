@@ -362,6 +362,7 @@ async fn dial_and_handshake(
             Vec::new(),
             false, // honest light role
             version,
+            None, // we keep no BZZ records, so nothing to hold a replayed one against
         )
         .await
         {
@@ -397,8 +398,9 @@ fn mount_sinks(control: &mut Control, hint_tx: mpsc::Sender<PeerHint>) {
     tokio::spawn(run_drain_sink(pricing, 1024));
     tokio::spawn(run_hive_sink(hive_v2, hint_tx.clone()));
     tokio::spawn(run_hive_sink(hive_v1, hint_tx));
-    tokio::spawn(ant_p2p::pseudosettle::run_inbound(pseudosettle));
-    tokio::spawn(ant_p2p::swap::drain_inbound_unconfigured(swap));
+    // Ours since ant v0.5.80 (see `direct::run_pseudosettle_sink`).
+    tokio::spawn(crate::direct::run_pseudosettle_sink(pseudosettle));
+    tokio::spawn(run_drain_sink(swap, crate::direct::SWAP_CHEQUE_MAX));
 }
 
 async fn run_hive_sink(mut incoming: IncomingStreams, hint_tx: mpsc::Sender<PeerHint>) {

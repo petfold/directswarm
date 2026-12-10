@@ -39,6 +39,22 @@
 //! under it at once, and leaves a `<name>.lost` marker when it moves an
 //! unreadable file aside (ant issue #140, PRs #126/#141).
 //!
+//! Since ant v0.5.80 (PR #314) upstream also keeps two side figures per
+//! beneficiary, in sections of their own: the highest cumulative known
+//! DELIVERED (`<chequebook hex>.confirmed:<beneficiary hex>`) and the
+//! issued cumulative that figure was recorded with
+//! (`<chequebook hex>.tracked:<beneficiary hex>`). Every cheque line in
+//! its journal now carries all three, and a delivery adds a line with
+//! the confirmed figure alone. Upstream builds the next cheque on the
+//! confirmed figure, never below the issued one. We keep no confirmed
+//! figure: every cheque here builds on the ISSUED cumulative, which is
+//! upstream's floor too, so the issued sections are all this ledger
+//! needs. Our own chequebook's side figures are checked like any entry
+//! and otherwise left out; our rewrite of the flat map drops them, and
+//! upstream then counts each of those beneficiaries as confirmed up to
+//! its issued cumulative, which is what this client assumed when it
+//! paid them.
+//!
 //! So if upstream ant ever opens our file, our bare keys come back
 //! sectioned and the newest cheques may sit only in its journal. The
 //! old loader skipped any key it didn't recognize, which would have
@@ -48,7 +64,8 @@
 //! therefore takes the larger figure across the file and both journals,
 //! and fails closed — `open` errors before anything dials or pays —
 //! on anything it cannot account for: an unreadable file, a malformed
-//! entry, another chequebook's section, a lost marker. (Reading is a
+//! entry, another chequebook's section (side figures included), a lost
+//! marker. (Reading is a
 //! one-shot merge at open: never run upstream ant on this file while a
 //! directswarm process holds it.)
 
@@ -220,25 +237,41 @@ fn is_commit_mark(line: &[u8]) -> bool {
         .is_some_and(|d| !d.is_empty() && d.iter().all(u8::is_ascii_digit))
 }
 
+/// Suffixes of upstream ant's side sections (ant ≥ v0.5.80): a
+/// chequebook's confirmed and tracked cumulatives (see the module docs).
+const SIDE_SECTIONS: [&str; 2] = [".confirmed", ".tracked"];
+
 /// Merge one JSON object of ledger entries into `out`, keeping the
 /// larger figure per beneficiary (cumulatives only grow). Keys are a
 /// bare `<beneficiary hex>` (ours, and pre-section ant) or
 /// `<chequebook hex>:<beneficiary hex>` (ant ≥ the sectioned ledger);
 /// values are decimal strings (a bare JSON integer is accepted too).
+/// Our chequebook's side figures, `<chequebook hex>.confirmed:…` and
+/// `<chequebook hex>.tracked:…`, must be well formed too but are not
+/// issued cumulatives: they stay out of `out`.
 fn merge_object(bytes: &[u8], ours: &str, out: &mut HashMap<String, U256>) -> Result<(), String> {
     let is_addr = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let entries: HashMap<String, serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|e| format!("not a JSON object of entries: {e}"))?;
     for (key, value) in entries {
-        let beneficiary = match key.split_once(':') {
-            None if is_addr(&key) => key.as_str(),
-            Some((cb, ben)) if is_addr(cb) && is_addr(ben) => {
+        // `Some(beneficiary)` for an issued cumulative, `None` for one
+        // of our chequebook's side figures.
+        let issued_to = match key.split_once(':') {
+            None if is_addr(&key) => Some(key.as_str()),
+            Some((section, ben)) if is_addr(ben) => {
+                let side = SIDE_SECTIONS
+                    .iter()
+                    .find_map(|suffix| section.strip_suffix(suffix));
+                let cb = side.unwrap_or(section);
+                if !is_addr(cb) {
+                    return Err(format!("unrecognized key {key:?}"));
+                }
                 if !cb.eq_ignore_ascii_case(ours) {
                     return Err(format!(
                         "entry {key:?} belongs to chequebook 0x{cb}, not ours (0x{ours})"
                     ));
                 }
-                ben
+                side.is_none().then_some(ben)
             }
             _ => return Err(format!("unrecognized key {key:?}")),
         };
@@ -258,8 +291,10 @@ fn merge_object(bytes: &[u8], ours: &str, out: &mut HashMap<String, U256>) -> Re
         }
         let cumulative =
             U256::from_dec_str(&digits).map_err(|e| format!("entry {key:?}: {e:?}"))?;
-        let slot = out.entry(beneficiary.to_ascii_lowercase()).or_default();
-        *slot = (*slot).max(cumulative);
+        if let Some(beneficiary) = issued_to {
+            let slot = out.entry(beneficiary.to_ascii_lowercase()).or_default();
+            *slot = (*slot).max(cumulative);
+        }
     }
     Ok(())
 }
@@ -315,8 +350,9 @@ mod tests {
     }
 
     /// The pinned upstream ant adopts our flat file into its sectioned
-    /// layout and journals new cheques; every figure must stay visible
-    /// to us — before the journal is folded and after.
+    /// layout and journals new cheques, with its confirmed and tracked
+    /// side figures; every issued figure must stay visible to us —
+    /// before the journal is folded and after.
     #[tokio::test]
     async fn reads_upstream_ant_sections_and_journal() {
         let dir = fresh_dir("ant");
@@ -333,18 +369,34 @@ mod tests {
             U256::from(5_000u64),
             "ant adopts bare entries"
         );
+        // A cheque to `b` that arrived, and one to `a` that did not.
         ant.record_issued(&b, U256::from(7_000u64)).unwrap();
+        ant.confirm_delivered(&b, U256::from(7_000u64))
+            .wait()
+            .unwrap();
+        ant.record_issued(&a, U256::from(9_000u64)).unwrap();
+        assert_eq!(ant.confirmed_for(&a), U256::from(5_000u64));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.contains(&format!("{}:", hex::encode(CB))),
             "ant sectioned it: {text}"
         );
+        let journal = std::fs::read_to_string(sibling(&path, ".journal")).unwrap();
+        for side in SIDE_SECTIONS {
+            assert!(
+                journal.contains(&format!("{}{side}:", hex::encode(CB))),
+                "ant journals its {side} figures: {journal}"
+            );
+        }
         {
             let l = FastLedger::open(path.clone(), &CB).unwrap();
+            // The issued 9,000, not the 5,000 ant counts as delivered:
+            // ant's next cheque never goes below the issued figure
+            // either, and the peer may well hold the 9,000 one.
             assert_eq!(
                 l.cumulative_for(&a),
-                U256::from(5_000u64),
-                "from the section"
+                U256::from(9_000u64),
+                "from the journal, over the section"
             );
             assert_eq!(
                 l.cumulative_for(&b),
@@ -359,9 +411,53 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for side in SIDE_SECTIONS {
+            assert!(
+                text.contains(&format!("{}{side}:", hex::encode(CB))),
+                "folded with its {side} figures: {text}"
+            );
+        }
         let l = FastLedger::open(path.clone(), &CB).unwrap();
-        assert_eq!(l.cumulative_for(&a), U256::from(5_000u64));
+        assert_eq!(l.cumulative_for(&a), U256::from(9_000u64));
         assert_eq!(l.cumulative_for(&b), U256::from(7_000u64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Upstream's side figures say what was DELIVERED, not what was
+    /// issued: ours are read and checked, and never become a cumulative.
+    #[tokio::test]
+    async fn side_figures_are_checked_but_never_issued() {
+        let dir = fresh_dir("side");
+        let path = dir.join("outbound-cheques.json");
+        let (cb, ben, quiet) = (hex::encode(CB), "ab".repeat(20), "cd".repeat(20));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"{cb}:{ben}":"9","{cb}.confirmed:{ben}":"4","{cb}.tracked:{ben}":"9","{cb}.confirmed:{quiet}":"77","{cb}.tracked:{quiet}":"77"}}"#
+            ),
+        )
+        .unwrap();
+        // A delivery's journal line holds the confirmed figure alone.
+        std::fs::write(
+            sibling(&path, ".journal"),
+            format!("{{\"{cb}.confirmed:{ben}\":\"9\"}}\n#1\n"),
+        )
+        .unwrap();
+        let l = FastLedger::open(path.clone(), &CB).unwrap();
+        assert_eq!(l.cumulative_for(&[0xab; 20]), U256::from(9u64));
+        assert_eq!(
+            l.cumulative_for(&[0xcd; 20]),
+            U256::zero(),
+            "side figures alone issue nothing"
+        );
+        // Our rewrite keeps the issued figures and only those.
+        l.flush().unwrap();
+        drop(l);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(".confirmed") && !text.contains(".tracked"));
+        let l = FastLedger::open(path.clone(), &CB).unwrap();
+        assert_eq!(l.cumulative_for(&[0xab; 20]), U256::from(9u64));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -386,22 +482,76 @@ mod tests {
         let dir = fresh_dir("bad");
         let path = dir.join("outbound-cheques.json");
         let (cb, ben, other) = (hex::encode(CB), "ab".repeat(20), "cc".repeat(20));
-        for (body, why) in [
-            (format!(r#"{{"{ben}":"12x"}}"#), "non-decimal cumulative"),
+        for (body, why, says) in [
+            (
+                format!(r#"{{"{ben}":"12x"}}"#),
+                "non-decimal cumulative",
+                "is not a decimal",
+            ),
             (
                 format!(r#"{{"{ben}":""}}"#),
                 "empty cumulative (bee#5656 shape)",
+                "is not a decimal",
             ),
             (
                 format!(r#"{{"{other}:{ben}":"5"}}"#),
                 "another chequebook's section",
+                "not ours",
             ),
-            (r#"{"not-an-address":"5"}"#.to_owned(), "unrecognized key"),
-            ("garbage".to_owned(), "not JSON"),
+            (
+                r#"{"not-an-address":"5"}"#.to_owned(),
+                "unrecognized key",
+                "unrecognized key",
+            ),
+            ("garbage".to_owned(), "not JSON", "not a JSON object"),
+            (
+                format!(r#"{{"{other}.confirmed:{ben}":"5"}}"#),
+                "another chequebook's confirmed figures",
+                "not ours",
+            ),
+            (
+                format!(r#"{{"{other}.tracked:{ben}":"5"}}"#),
+                "another chequebook's tracked figures",
+                "not ours",
+            ),
+            (
+                format!(r#"{{"{cb}.confirmed:{ben}":"5x"}}"#),
+                "non-decimal side figure",
+                "is not a decimal",
+            ),
+            (
+                format!(r#"{{"{cb}.tracked:{ben}":""}}"#),
+                "empty side figure",
+                "is not a decimal",
+            ),
+            (
+                format!(r#"{{"{cb}.settled:{ben}":"5"}}"#),
+                "a side section we don't know",
+                "unrecognized key",
+            ),
+            (
+                format!(r#"{{"{cb}.confirmed.tracked:{ben}":"5"}}"#),
+                "stacked suffixes",
+                "unrecognized key",
+            ),
+            (
+                format!(r#"{{".confirmed:{ben}":"5"}}"#),
+                "no chequebook",
+                "unrecognized key",
+            ),
         ] {
             std::fs::write(&path, body).unwrap();
-            assert!(FastLedger::open(path.clone(), &CB).is_err(), "{why}");
+            let err = FastLedger::open(path.clone(), &CB).err().expect(why);
+            assert!(err.to_string().contains(says), "{why}: {err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fails_closed_on_a_lost_marker_and_journal_damage() {
+        let dir = fresh_dir("lost");
+        let path = dir.join("outbound-cheques.json");
+        let (cb, ben) = (hex::encode(CB), "ab".repeat(20));
 
         std::fs::write(&path, format!(r#"{{"{ben}":"5"}}"#)).unwrap();
         std::fs::write(sibling(&path, ".lost"), "{}").unwrap();
