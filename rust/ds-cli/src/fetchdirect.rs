@@ -83,16 +83,10 @@ pub struct FetchDirectArgs {
     pub output: Option<PathBuf>,
     #[arg(long, default_value = "http://localhost:1633")]
     pub bee_url: String,
-    #[arg(long, default_value = "../.phase0/reach-data/keys/swarm.key")]
-    pub swarm_key: PathBuf,
-    #[arg(long, default_value = "directswarm-reach")]
-    pub password: String,
-    #[arg(long, default_value = "../.phase1/identity/overlay-nonce.hex")]
-    pub nonce_file: PathBuf,
-    #[arg(long, default_value = "../.phase1/identity/outbound-cheques.json")]
-    pub ledger: PathBuf,
-    #[arg(long, default_value = "0xE8C7aD1Af8CAb91E2695EfD1a12dBfCc186dFD41")]
-    pub chequebook: String,
+    #[command(flatten)]
+    pub identity: crate::ident::IdentityArgs,
+    #[command(flatten)]
+    pub settle: crate::ident::SettleArgs,
     #[arg(long, default_value = "https://rpc.gnosischain.com")]
     pub rpc_url: String,
     #[arg(long, default_value_t = 1)]
@@ -184,23 +178,22 @@ pub async fn run(args: FetchDirectArgs) -> i32 {
             return 2;
         }
     };
-    let chequebook = match parse_hex::<20>("chequebook", &args.chequebook) {
-        Ok(c) => c,
+    let (chequebook, ledger_path) = match args
+        .settle
+        .chequebook(&args.identity)
+        .and_then(|c| Ok((c, args.settle.ledger_path(&args.identity)?)))
+    {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
         }
     };
     // The topology reference overlay is our own; recompute after identity.
-    let identity = match ds_net::Identity::load(
-        &args.swarm_key,
-        &args.password,
-        &args.nonce_file,
-        args.network_id,
-    ) {
+    let identity = match args.identity.load(args.network_id) {
         Ok(id) => id,
         Err(e) => {
-            eprintln!("error: identity: {e:#}");
+            eprintln!("error: identity: {e}");
             return 1;
         }
     };
@@ -225,7 +218,7 @@ pub async fn run(args: FetchDirectArgs) -> i32 {
         chain_id: args.chain_id,
         chequebook,
         rpc_url: args.rpc_url.clone(),
-        ledger_path: args.ledger.clone(),
+        ledger_path,
         bee_url: args.bee_url.clone(),
         store_base: args.store_base.clone(),
         peerstate_path: args.peerstate.clone(),

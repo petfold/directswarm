@@ -40,12 +40,8 @@ pub struct CrawlArgs {
     /// Overall wall-clock cap in seconds.
     #[arg(long, default_value_t = 600)]
     pub wall_secs: u64,
-    #[arg(long, default_value = "../.phase0/reach-data/keys/swarm.key")]
-    pub swarm_key: PathBuf,
-    #[arg(long, default_value = "directswarm-reach")]
-    pub password: String,
-    #[arg(long, default_value = "../.phase1/identity/overlay-nonce.hex")]
-    pub nonce_file: PathBuf,
+    #[command(flatten)]
+    pub identity: crate::ident::IdentityArgs,
     #[arg(long, default_value_t = 1)]
     pub network_id: u64,
     /// Write the topology cache here as CSV.
@@ -144,15 +140,10 @@ pub async fn run(args: CrawlArgs) -> i32 {
             return 2;
         }
     };
-    let identity = match ds_net::Identity::load(
-        &args.swarm_key,
-        &args.password,
-        &args.nonce_file,
-        args.network_id,
-    ) {
+    let identity = match args.identity.load(args.network_id) {
         Ok(id) => id,
         Err(e) => {
-            eprintln!("error: identity: {e:#}");
+            eprintln!("error: identity: {e}");
             return 1;
         }
     };

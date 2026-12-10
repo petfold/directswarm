@@ -7,6 +7,8 @@ mod crawl;
 mod fetchdirect;
 mod fund;
 mod growth_cmd;
+mod ident;
+mod identity_cmd;
 mod probe;
 
 use clap::{Parser, Subcommand};
@@ -52,6 +54,16 @@ enum Command {
     /// Deposit BZZ from the settlement wallet into its chequebook
     /// (spends real xBZZ; prints balances and the tx hash).
     FundChequebook(Box<fund::FundArgs>),
+    /// Create the settlement identity: a new key, locked with a
+    /// password that is generated unless a password file is already
+    /// there. Sends nothing, spends nothing, never overwrites a key.
+    NewIdentity(Box<identity_cmd::NewIdentityArgs>),
+    /// Show the settlement identity's addresses and what its wallet
+    /// and chequebook hold (reads only).
+    ShowIdentity(Box<identity_cmd::ShowIdentityArgs>),
+    /// Deploy the identity's chequebook through bee's factory (one
+    /// transaction; spends gas in xDAI) and save its address.
+    DeployChequebook(Box<identity_cmd::DeployChequebookArgs>),
 }
 
 fn parse_ref(reference: &str) -> Result<[u8; 32], String> {
@@ -102,6 +114,18 @@ async fn main() {
         }
         Command::FundChequebook(args) => {
             let code = fund::run(*args).await;
+            std::process::exit(code);
+        }
+        Command::NewIdentity(args) => {
+            let code = identity_cmd::new_identity(&args);
+            std::process::exit(code);
+        }
+        Command::ShowIdentity(args) => {
+            let code = identity_cmd::show_identity(*args).await;
+            std::process::exit(code);
+        }
+        Command::DeployChequebook(args) => {
+            let code = identity_cmd::deploy_chequebook(*args).await;
             std::process::exit(code);
         }
     }

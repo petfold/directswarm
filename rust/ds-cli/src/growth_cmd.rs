@@ -24,21 +24,10 @@ pub struct GrowthArgs {
     /// Cap on DISTINCT chunks loaded (they are cycled for sustained load).
     #[arg(long, default_value_t = 600)]
     pub max_chunks: usize,
-    /// Web3 v3 keystore holding the settlement key.
-    #[arg(long, default_value = "../.phase0/reach-data/keys/swarm.key")]
-    pub swarm_key: PathBuf,
-    /// Keystore password.
-    #[arg(long, default_value = "directswarm-reach")]
-    pub password: String,
-    /// Overlay nonce file.
-    #[arg(long, default_value = "../.phase1/identity/overlay-nonce.hex")]
-    pub nonce_file: PathBuf,
-    /// Outbound cheque ledger path (persisted cumulative per beneficiary).
-    #[arg(long, default_value = "../.phase1/identity/outbound-cheques.json")]
-    pub ledger: PathBuf,
-    /// Our chequebook contract (0x hex).
-    #[arg(long, default_value = "0xE8C7aD1Af8CAb91E2695EfD1a12dBfCc186dFD41")]
-    pub chequebook: String,
+    #[command(flatten)]
+    pub identity: crate::ident::IdentityArgs,
+    #[command(flatten)]
+    pub settle: crate::ident::SettleArgs,
     /// Gnosis RPC for the one-time cached-invariant read.
     #[arg(long, default_value = "https://rpc.gnosischain.com")]
     pub rpc_url: String,
@@ -125,7 +114,11 @@ pub async fn run(args: GrowthArgs) -> i32 {
             return 2;
         }
     };
-    let chequebook = match parse_hex::<20>("chequebook", &args.chequebook) {
+    let (chequebook, ledger_path) = match args
+        .settle
+        .chequebook(&args.identity)
+        .and_then(|c| Ok((c, args.settle.ledger_path(&args.identity)?)))
+    {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -154,15 +147,10 @@ pub async fn run(args: GrowthArgs) -> i32 {
                 return 2;
             }
         };
-    let identity = match ds_net::Identity::load(
-        &args.swarm_key,
-        &args.password,
-        &args.nonce_file,
-        args.network_id,
-    ) {
+    let identity = match args.identity.load(args.network_id) {
         Ok(id) => id,
         Err(e) => {
-            eprintln!("error: identity: {e:#}");
+            eprintln!("error: identity: {e}");
             return 1;
         }
     };
@@ -185,7 +173,7 @@ pub async fn run(args: GrowthArgs) -> i32 {
         chain_id: args.chain_id,
         chequebook,
         rpc_url: args.rpc_url.clone(),
-        ledger_path: args.ledger.clone(),
+        ledger_path,
         pipeline_depth: args.pipeline.clamp(1, 32),
         max_issue_plur: args.max_issue_plur,
         growth_secs: args.growth_secs,

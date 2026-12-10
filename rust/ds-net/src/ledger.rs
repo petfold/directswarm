@@ -144,6 +144,18 @@ impl FastLedger {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
+    /// How many beneficiaries hold a cheque of ours, and the sum of
+    /// their cumulatives: everything this chequebook has promised.
+    #[must_use]
+    pub fn totals(&self) -> (usize, U256) {
+        self.map.lock().map_or((0, U256::zero()), |g| {
+            let sum = g
+                .values()
+                .fold(U256::zero(), |acc, v| acc.saturating_add(*v));
+            (g.len(), sum)
+        })
+    }
+
     fn snapshot(&self) -> Vec<(String, U256)> {
         self.map.lock().map_or_else(
             |_| Vec::new(),
