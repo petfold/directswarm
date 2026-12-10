@@ -267,11 +267,19 @@ async fn harvest(
     }
 }
 
-#[derive(libp2p::swarm::NetworkBehaviour)]
-struct Behaviour {
-    stream: StreamBehaviour,
-    identify: identify::Behaviour,
-    ping: ping::Behaviour,
+use derived::{Behaviour, BehaviourEvent};
+
+/// Holds only [`Behaviour`]: see `direct::derived` for why.
+#[allow(unreachable_code)]
+mod derived {
+    use super::{identify, ping, StreamBehaviour};
+
+    #[derive(libp2p::swarm::NetworkBehaviour)]
+    pub(super) struct Behaviour {
+        pub(super) stream: StreamBehaviour,
+        pub(super) identify: identify::Behaviour,
+        pub(super) ping: ping::Behaviour,
+    }
 }
 
 enum Cmd {

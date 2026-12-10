@@ -355,11 +355,26 @@ pub async fn probe_storer(
     })
 }
 
-#[derive(libp2p::swarm::NetworkBehaviour)]
-pub(crate) struct Behaviour {
-    pub(crate) stream: StreamBehaviour,
-    pub(crate) identify: identify::Behaviour,
-    pub(crate) ping: ping::Behaviour,
+pub(crate) use derived::{Behaviour, BehaviourEvent};
+
+/// Holds only [`Behaviour`], so the allow below covers the code that
+/// `#[derive(NetworkBehaviour)]` generates and nothing else: the derived
+/// `impl NetworkBehaviour` is a sibling item, so an attribute on the
+/// struct itself would not reach it.
+// `unreachable_code`: libp2p-stream's handler reports `Infallible`, and
+// the derive forwards that event as a call argument, which rustc flags
+// as unreachable since 1.100. The code is libp2p-swarm-derive's, not
+// ours, and is correct as generated (upstream ant does the same).
+#[allow(unreachable_code)]
+mod derived {
+    use super::{identify, ping, StreamBehaviour};
+
+    #[derive(libp2p::swarm::NetworkBehaviour)]
+    pub(crate) struct Behaviour {
+        pub(crate) stream: StreamBehaviour,
+        pub(crate) identify: identify::Behaviour,
+        pub(crate) ping: ping::Behaviour,
+    }
 }
 
 pub(crate) fn extract_peer_id(addr: &Multiaddr) -> Option<PeerId> {
