@@ -1,7 +1,9 @@
 //! `directswarm fetch-direct` — M4: fetch a payload's chunks across N
-//! settled storer connections (topology cache + bee fallback), then
-//! optionally reassemble + byte-verify. Reports aggregate throughput
-//! for the connection-scaling measurement.
+//! settled storer connections (topology cache + bee fallback) into the
+//! local store, and report aggregate throughput for the
+//! connection-scaling measurement. `--verify` is a separate, offline
+//! invocation: it reassembles the payload from the store and fetches
+//! nothing.
 
 use clap::Args;
 use ds_core::{NodeRecord, SwarmAddress, TopologyCache};
@@ -56,7 +58,9 @@ pub struct FetchDirectArgs {
     #[arg(long, default_value_t = false)]
     pub stall_exit: bool,
     /// Prepay-first settlement (one up-front cheque per storer + slice
-    /// top-ups, converging to the exact consumed amount).
+    /// top-ups, converging to the exact consumed amount). What a
+    /// connection has prepaid and not consumed when it closes is
+    /// forfeited; the report says how much.
     #[arg(long, default_value_t = false)]
     pub prepay: bool,
     /// Fetch the payload this many times over PERSISTENT connections
@@ -69,8 +73,9 @@ pub struct FetchDirectArgs {
     /// plane's alone.
     #[arg(long, default_value_t = false)]
     pub direct_only: bool,
-    /// Reassemble + byte-verify after fetch (needs --reference and a
-    /// complete chunk set in the store).
+    /// Verify only: reassemble the payload from the local store into
+    /// --output and stop. Nothing is fetched, nothing is dialed, no key
+    /// is loaded; an incomplete store is an error. Needs --reference.
     #[arg(long, default_value_t = false)]
     pub verify: bool,
     /// Output file for --verify.
@@ -162,6 +167,12 @@ fn load_topology(path: &std::path::Path, reference: SwarmAddress) -> Result<Topo
 
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub async fn run(args: FetchDirectArgs) -> i32 {
+    if args.verify {
+        // Store-only by contract. Fetching what a store lacks is a
+        // decision with a spend attached, so it is never a side effect
+        // of asking whether the store is complete.
+        return verify(&args).await;
+    }
     let chunks = match load_chunks(&args.chunks_csv, args.max_chunks) {
         Ok(c) if !c.is_empty() => c,
         Ok(_) => {
@@ -232,6 +243,9 @@ pub async fn run(args: FetchDirectArgs) -> i32 {
 
     let warm_pool = std::sync::Arc::new(ds_net::schedule::ConnPool::default());
     let mut report = None;
+    // Prepaid, unconsumed units on connections that closed, summed over
+    // every iteration (the report below is the last iteration's).
+    let mut forfeited_closed = 0u64;
     for iter in 1..=args.repeat.max(1) {
         if iter > 1 {
             // Cold local store per iteration; connections stay warm.
@@ -256,6 +270,7 @@ pub async fn run(args: FetchDirectArgs) -> i32 {
                     r.direct_mbps(),
                     warm_pool.lock().map_or(0, |g| g.len())
                 );
+                forfeited_closed += r.surplus_forfeited_units;
                 report = Some(r);
             }
             Err(e) => {
@@ -302,11 +317,20 @@ pub async fn run(args: FetchDirectArgs) -> i32 {
         "peer learning:   {} λ measured this run; {}/{} connections zero-debt CONFIRMED by peer",
         report.lambdas_measured, report.zero_confirmed_conns, report.connections_opened
     );
-    if report.surplus_parked_units > 0 {
+    let setup = report.setup_failures;
+    println!(
+        "setup failures:  {} dial + {} handshake + {} overlay mismatch (storers tried, not used)",
+        setup.dial, setup.handshake, setup.overlay_mismatch
+    );
+    // The warm connections close when this process exits, and bee
+    // zeroes our surplus at the next connect: what they still hold is
+    // forfeited too.
+    let forfeited_at_exit = ds_net::schedule::parked_surplus_units(&warm_pool);
+    let forfeited = forfeited_closed + forfeited_at_exit;
+    if forfeited > 0 {
         println!(
-            "surplus parked:  {} units (~{:.5} xBZZ) prepaid-unconsumed, reusable at those peers",
-            report.surplus_parked_units,
-            report.surplus_parked_units as f64 * 1e5 / 1e16
+            "prepaid, unused: {forfeited} units (~{:.5} xBZZ) FORFEITED: {forfeited_closed} on connections closed during the run + {forfeited_at_exit} on warm connections closed at exit",
+            forfeited as f64 * 1e5 / 1e16
         );
     }
     if !report.errors.is_empty() {
@@ -324,9 +348,6 @@ pub async fn run(args: FetchDirectArgs) -> i32 {
         eprintln!("warning: csv append failed: {e}");
     }
 
-    if args.verify {
-        return verify(&args).await;
-    }
     i32::from(report.chunks_from_direct == 0)
 }
 

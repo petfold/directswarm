@@ -92,11 +92,12 @@ pub struct GrowthOptions {
     /// Number of λ samples between growth and ceiling.
     pub lambda_samples: u32,
     /// Prepay this many accounting units as ONE cheque before the
-    /// ceiling phase (0 = off). Bee parks over-payment in a persisted
-    /// per-peer surplus and its debit path consumes surplus BEFORE
-    /// touching the balance, so prepaid service never approaches the
+    /// ceiling phase (0 = off). Bee books over-payment as a per-peer
+    /// surplus and its debit path consumes surplus BEFORE touching the
+    /// balance, so prepaid service never approaches the
     /// threshold/validation throttle — the per-connection ceiling
-    /// becomes the wire, not the accounting.
+    /// becomes the wire, not the accounting. The surplus lasts as long
+    /// as the connection: bee zeroes it at the next connect.
     pub prepay_units: u64,
     /// JSONL event log (one line per threshold/cheque/sample/λ event).
     pub jsonl_path: PathBuf,

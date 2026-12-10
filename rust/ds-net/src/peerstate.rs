@@ -13,6 +13,14 @@
 //! - `settled_units`: lifetime units we settled with this peer (spend
 //!   audit + growth bookkeeping).
 //! - `last_ok_unix`: when we last closed a connection cleanly.
+//!
+//! What we do NOT remember: credit. Bee zeroes a peer's balance and
+//! surplus at every connect (`Accounting.Connect`), so prepaid units
+//! that a connection leaves unconsumed are gone when it closes. This
+//! file once carried them in a `surplus_units` column and the scheduler
+//! spent them on the next connection, which was fetching on credit
+//! that no longer existed. The column is still read past in old files
+//! and is never written.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,10 +35,6 @@ pub struct PeerState {
     /// Measured service rate in tenths of chunks/s (EWMA of saturated
     /// samples) — the direct bandwidth signal for member selection.
     pub service_cps_x10: u32,
-    /// Prepaid-but-unconsumed units parked at this peer (bee persists
-    /// them as our surplus). A reconnect starts with this as spendable
-    /// credit instead of re-prepaying.
-    pub surplus_units: u64,
     pub last_ok_unix: u64,
 }
 
@@ -41,8 +45,6 @@ pub struct PeerObservation {
     pub lambda_ms: Option<u64>,
     pub settled_units_delta: u64,
     pub service_cps_x10: Option<u32>,
-    /// Absolute parked surplus after this connection (prepay mode).
-    pub surplus_units_abs: Option<u64>,
     pub clean_close: bool,
 }
 
@@ -52,7 +54,7 @@ pub struct PeerStateStore {
 }
 
 const HEADER: &str =
-    "overlay_hex,threshold_last,lambda_ms,settled_units,last_ok_unix,service_cps_x10,surplus_units";
+    "overlay_hex,threshold_last,lambda_ms,settled_units,last_ok_unix,service_cps_x10";
 
 impl PeerStateStore {
     /// Load the store (missing file = empty store).
@@ -83,7 +85,9 @@ impl PeerStateStore {
                         settled_units: s.parse().unwrap_or(0),
                         // column added later; old rows lack it
                         service_cps_x10: cols.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
-                        surplus_units: cols.get(6).and_then(|v| v.parse().ok()).unwrap_or(0),
+                        // A 7th column (`surplus_units`) in files written
+                        // before 2026-12 is ignored on purpose: see the
+                        // module docs.
                         last_ok_unix: ok.parse().unwrap_or(0),
                     },
                 );
@@ -101,8 +105,7 @@ impl PeerStateStore {
     }
 
     /// Merge an observation for `overlay` (max threshold, latest λ,
-    /// summed settled units, absolute surplus) and persist the whole
-    /// store atomically.
+    /// summed settled units) and persist the whole store atomically.
     pub fn record(&self, overlay: &[u8; 32], obs: &PeerObservation) {
         let Ok(mut map) = self.map.lock() else {
             return;
@@ -113,11 +116,6 @@ impl PeerStateStore {
             e.lambda_ms = obs.lambda_ms;
         }
         e.settled_units = e.settled_units.saturating_add(obs.settled_units_delta);
-        if let Some(su) = obs.surplus_units_abs {
-            // Absolute: the caller accounted for any pre-existing
-            // surplus it started from.
-            e.surplus_units = su;
-        }
         if let Some(r) = obs.service_cps_x10 {
             // EWMA (α = 0.5): responsive but smooths one-off outliers.
             e.service_cps_x10 = if e.service_cps_x10 == 0 {
@@ -147,14 +145,13 @@ impl PeerStateStore {
         for (overlay, s) in entries {
             writeln!(
                 f,
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{}",
                 hex::encode(overlay),
                 s.threshold_last,
                 s.lambda_ms.map_or_else(String::new, |l| l.to_string()),
                 s.settled_units,
                 s.last_ok_unix,
-                s.service_cps_x10,
-                s.surplus_units
+                s.service_cps_x10
             )?;
         }
         f.sync_all()?;
@@ -182,7 +179,6 @@ mod tests {
                     lambda_ms: Some(1210),
                     settled_units_delta: 1000,
                     service_cps_x10: Some(200),
-                    surplus_units_abs: Some(42),
                     clean_close: true,
                 },
             );
@@ -200,8 +196,48 @@ mod tests {
         assert_eq!(e.threshold_last, 9_450_000);
         assert_eq!(e.lambda_ms, Some(1210));
         assert_eq!(e.settled_units, 1500);
-        assert_eq!(e.surplus_units, 42);
         assert!(e.last_ok_unix > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file from before 2026-12 has a 7th column, `surplus_units`:
+    /// credit that bee had already zeroed. It must load without that
+    /// credit and must not be written back.
+    #[test]
+    fn old_surplus_column_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("ds-peerstate-old-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("peerstate.csv");
+        let ov = [9u8; 32];
+        let old = format!(
+            "overlay_hex,threshold_last,lambda_ms,settled_units,last_ok_unix,service_cps_x10,surplus_units\n\
+             {},9450000,1210,1000,1762675200,200,57500000\n",
+            hex::encode(ov)
+        );
+        std::fs::write(&path, old).unwrap();
+
+        let st = PeerStateStore::open(&path);
+        let e = st.get(&ov).unwrap();
+        assert_eq!(
+            (
+                e.threshold_last,
+                e.lambda_ms,
+                e.settled_units,
+                e.service_cps_x10,
+                e.last_ok_unix
+            ),
+            (9_450_000, Some(1210), 1000, 200, 1_762_675_200),
+            "everything but the credit survives"
+        );
+        st.record(&ov, &PeerObservation::default());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next(), Some(HEADER));
+        assert!(!text.contains("surplus"), "{text}");
+        assert!(!text.contains("57500000"), "{text}");
+        for line in text.lines() {
+            assert_eq!(line.split(',').count(), 6, "{line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

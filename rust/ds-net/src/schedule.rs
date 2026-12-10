@@ -82,6 +82,14 @@ const LAMBDA_PROBE_UNITS: u64 = 50_000;
 const LAMBDA_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Exchange-rate fallback for spend projection before the first cheque.
 const DEFAULT_RATE: u64 = 100_000;
+/// Per-chunk price assumed before the first chunk of a bucket is
+/// priced: a depth-9 neighbour's price for a chunk at proximity 9.
+const DEFAULT_CHUNK_PRICE: u64 = 230_000;
+/// One prepay slice, in chunks: the most a connection pays ahead.
+const PREPAY_SLICE_CHUNKS: u64 = 250;
+/// A connection that already holds credit tops up only when it is
+/// short by more than this many chunks (no dust cheques).
+const PREPAY_TOPUP_MIN_CHUNKS: u64 = 10;
 
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // independent feature switches
@@ -120,10 +128,13 @@ pub struct ScheduleOptions {
     pub direct_only: bool,
     /// Prepay-first settlement: one up-front cheque per storer sized to
     /// a slice of its assigned bucket, topped up at a low-water mark,
-    /// converging to the exact consumed amount (bee parks over-payment
-    /// as persisted surplus and serves against it without engaging the
-    /// threshold/validation throttle — measured 2× per connection, and
-    /// it removes per-cheque pacing entirely).
+    /// converging to the exact consumed amount. Bee books over-payment
+    /// as our surplus and serves against it without engaging the
+    /// threshold/validation throttle (measured 2× per connection, and
+    /// it removes per-cheque pacing entirely). The surplus lasts only
+    /// as long as the connection: bee zeroes a peer's balance and
+    /// surplus at every connect, so what is unconsumed when a
+    /// connection closes is forfeited.
     pub prepay: bool,
     /// Wind the run down when the direct plane trickles: if fewer than
     /// 40 chunks landed in the last 20 s (after a 60 s grace), actors
@@ -148,10 +159,15 @@ pub struct ScheduleReport {
     pub cheque_plur: u128,
     pub refresh_units: u64,
     pub residual_debt_units: u64,
-    /// Units prepaid but unconsumed at close — parked as surplus at the
-    /// peers (persisted by their bee; spendable on our next fetch from
-    /// them, but illiquid).
-    pub surplus_parked_units: u64,
+    /// Units prepaid and unconsumed on connections that then closed:
+    /// paid and lost (bee zeroes our surplus at the next connect).
+    pub surplus_forfeited_units: u64,
+    /// Units prepaid and unconsumed on connections this fetch parked in
+    /// the warm pool. The next fetch over the same live connection
+    /// starts with them; they are forfeited when it closes.
+    pub surplus_kept_units: u64,
+    /// Storers we tried and never got a usable connection to.
+    pub setup_failures: SetupFailures,
     /// Connections whose end-of-run zero-debt was confirmed by the
     /// PEER (pseudosettle probe ACK == 0).
     pub zero_confirmed_conns: u64,
@@ -186,10 +202,48 @@ impl ScheduleReport {
     }
 }
 
+/// Why a selected storer never became a usable connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SetupFailures {
+    /// No dialable address, or the dial failed or timed out.
+    pub dial: u64,
+    /// Connected, but the Swarm handshake failed or timed out.
+    pub handshake: u64,
+    /// Handshake fine, but another node than the topology cache
+    /// promised answered at that address.
+    pub overlay_mismatch: u64,
+}
+
+impl SetupFailures {
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.dial + self.handshake + self.overlay_mismatch
+    }
+}
+
+/// The run-wide tally behind [`SetupFailures`].
+#[derive(Default)]
+struct SetupCounters {
+    dial: AtomicU64,
+    handshake: AtomicU64,
+    overlay_mismatch: AtomicU64,
+}
+
+impl SetupCounters {
+    fn snapshot(&self) -> SetupFailures {
+        SetupFailures {
+            dial: self.dial.load(Ordering::Relaxed),
+            handshake: self.handshake.load(Ordering::Relaxed),
+            overlay_mismatch: self.overlay_mismatch.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// A live, settled, zero-debt connection parked between fetches
 /// (daemon-warm mode). Reusing one skips dial + handshake +
 /// settle-wait + initial-prepay — the measured ~8–10 s per-connection
-/// dead time — and keeps the peer's surplus and threshold state hot.
+/// dead time — and keeps what only a connection that never closed
+/// still has at the peer: our surplus and the grown threshold.
 pub struct ParkedConn {
     control: Control,
     peer_id: PeerId,
@@ -199,10 +253,22 @@ pub struct ParkedConn {
     bye: tokio::sync::oneshot::Sender<()>,
     threshold_rx: watch::Receiver<Option<U256>>,
     lambda_ms: u64,
+    /// Units prepaid and not yet consumed over this connection. Bee
+    /// holds them as our surplus until the connection closes.
+    surplus_units: u64,
 }
 
 /// Pool of parked connections keyed by overlay, shared across fetches.
 pub type ConnPool = Mutex<HashMap<[u8; 32], ParkedConn>>;
+
+/// Prepaid, unconsumed units on the connections parked in `pool`. They
+/// are forfeited when those connections close, and dropping the pool
+/// closes them.
+#[must_use]
+pub fn parked_surplus_units(pool: &ConnPool) -> u64 {
+    pool.lock()
+        .map_or(0, |g| g.values().map(|c| c.surplus_units).sum())
+}
 
 use derived::{Behaviour, BehaviourEvent};
 
@@ -345,7 +411,9 @@ pub async fn fetch_scheduled(
     let opened = Arc::new(AtomicU64::new(0));
     let zero_confirmed = Arc::new(AtomicU64::new(0));
     let lambdas_measured = Arc::new(AtomicU64::new(0));
-    let surplus_parked = Arc::new(AtomicU64::new(0));
+    let surplus_forfeited = Arc::new(AtomicU64::new(0));
+    let surplus_kept = Arc::new(AtomicU64::new(0));
+    let setup = Arc::new(SetupCounters::default());
 
     // Fallback worker (bee forwarding) drains uncovered + failed chunks.
     let fallback = BeeApiFetcher::new(&opts.bee_url)?;
@@ -428,7 +496,9 @@ pub async fn fetch_scheduled(
         prepay: opts.prepay,
         warm: None,
         park_into: warm_pool.clone(),
-        surplus_parked: surplus_parked.clone(),
+        surplus_forfeited: surplus_forfeited.clone(),
+        surplus_kept: surplus_kept.clone(),
+        setup: setup.clone(),
         wind_down: wind_down.clone(),
         direct_bytes: direct_bytes.clone(),
         direct_ok: direct_ok.clone(),
@@ -485,12 +555,18 @@ pub async fn fetch_scheduled(
                 break;
             };
             let prefix = t.prefix;
-            let warm = warm_pool.as_ref().and_then(|p| {
-                p.lock()
-                    .ok()?
-                    .remove(&t.overlay)
-                    .filter(|c| c.alive.load(Ordering::Relaxed))
-            });
+            let warm = match warm_pool
+                .as_ref()
+                .and_then(|p| p.lock().ok()?.remove(&t.overlay))
+            {
+                Some(c) if c.alive.load(Ordering::Relaxed) => Some(c),
+                Some(dead) => {
+                    // It closed while parked: its surplus went with it.
+                    surplus_forfeited.fetch_add(dead.surplus_units, Ordering::Relaxed);
+                    None
+                }
+                None => None,
+            };
             let mut args = make_args(t);
             args.warm = warm;
             inflight.spawn(async move { (prefix, rate, run_connection(args).await) });
@@ -532,7 +608,9 @@ pub async fn fetch_scheduled(
     report.refresh_units = refresh_units.load(Ordering::Relaxed);
     report.residual_debt_units = residual;
     report.zero_confirmed_conns = zero_confirmed.load(Ordering::Relaxed);
-    report.surplus_parked_units = surplus_parked.load(Ordering::Relaxed);
+    report.surplus_forfeited_units = surplus_forfeited.load(Ordering::Relaxed);
+    report.surplus_kept_units = surplus_kept.load(Ordering::Relaxed);
+    report.setup_failures = setup.snapshot();
     report.lambdas_measured = lambdas_measured.load(Ordering::Relaxed);
     report.chunks_failed = (needed.len() as u64)
         .saturating_sub(report.chunks_from_direct + report.chunks_from_fallback)
@@ -788,7 +866,9 @@ struct ConnArgs {
     warm: Option<ParkedConn>,
     /// Park the connection here at clean close instead of hanging up.
     park_into: Option<Arc<ConnPool>>,
-    surplus_parked: Arc<AtomicU64>,
+    surplus_forfeited: Arc<AtomicU64>,
+    surplus_kept: Arc<AtomicU64>,
+    setup: Arc<SetupCounters>,
     /// Set by the stall detector: stop admitting, sweep, exit.
     wind_down: Arc<AtomicBool>,
     direct_bytes: Arc<AtomicU64>,
@@ -822,7 +902,43 @@ struct Pacer {
     last_cheque: Option<Instant>,
 }
 
+/// What a connection that never closed carries from its last fetch
+/// into the next one.
+#[derive(Clone, Copy)]
+struct Warm {
+    lambda_ms: u64,
+    surplus_units: u64,
+}
+
 impl Pacer {
+    /// Pacing state for one fetch over a connection.
+    ///
+    /// Bee zeroes a peer's balance and surplus at every connect, so a
+    /// new connection (`warm` = `None`) holds no credit, whatever an
+    /// earlier connection to the same peer left unconsumed. Only a
+    /// connection that never closed still holds its own.
+    fn start(
+        threshold_rx: watch::Receiver<Option<U256>>,
+        known_lambda_ms: Option<u64>,
+        warm: Option<Warm>,
+    ) -> Self {
+        Self {
+            mirror: Arc::new(Mirror::default()),
+            threshold_rx,
+            lambda_ms: warm
+                .map(|w| w.lambda_ms)
+                .or(known_lambda_ms)
+                .unwrap_or(DEFAULT_LAMBDA_MS),
+            unvalidated: VecDeque::new(),
+            rate: DEFAULT_RATE,
+            settled_units: 0,
+            prepaid: warm.map_or(0, |w| w.surplus_units),
+            avg_price: DEFAULT_CHUNK_PRICE,
+            last_refresh: None,
+            last_cheque: None,
+        }
+    }
+
     fn threshold(&self) -> u64 {
         self.threshold_rx
             .borrow()
@@ -860,6 +976,25 @@ impl Pacer {
     }
 }
 
+/// Units to prepay before a connection starts on its bucket: the work
+/// in sight, at most one slice, less what the connection already holds.
+/// Sized to the work because a prepayment left unconsumed is forfeited
+/// when the connection closes. A connection that already holds credit
+/// tops up only for a real shortfall.
+fn opening_prepay_units(bucket_remaining: usize, held: u64, price: u64) -> u64 {
+    let chunks = u64::try_from(bucket_remaining)
+        .unwrap_or(u64::MAX)
+        .min(PREPAY_SLICE_CHUNKS);
+    let target = chunks.saturating_mul(price);
+    if held == 0 {
+        target
+    } else if target > held.saturating_add(price.saturating_mul(PREPAY_TOPUP_MIN_CHUNKS)) {
+        target - held
+    } else {
+        0
+    }
+}
+
 /// One connection actor. Returns residual unsettled units (0 clean).
 #[allow(clippy::too_many_lines)]
 async fn run_connection(mut a: ConnArgs) -> u64 {
@@ -876,29 +1011,36 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
                 alive: w.alive,
                 bye_tx: w.bye,
                 threshold_rx: w.threshold_rx,
-                warm_lambda: Some(w.lambda_ms),
+                warm: Some(Warm {
+                    lambda_ms: w.lambda_ms,
+                    surplus_units: w.surplus_units,
+                }),
             },
         )
         .await;
     }
     let Some(peer_id) = crate::direct::extract_peer_id(&a.storer.underlay) else {
+        a.setup.dial.fetch_add(1, Ordering::Relaxed);
         return 0;
     };
     let mut swarm = match build_swarm(&a.keypair) {
         Ok(s) => s,
         Err(err) => {
             tracing::debug!(%peer_id, "swarm build failed: {err}");
+            a.setup.dial.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
     };
     let mut control = swarm.behaviour().stream.new_control();
     let (threshold_tx, threshold_rx) = watch::channel::<Option<U256>>(None);
     if mount_sinks(&mut control, threshold_tx).is_err() {
+        a.setup.dial.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
 
     let dial_started = Instant::now();
     if swarm.dial(a.storer.underlay.clone()).is_err() {
+        a.setup.dial.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
     let alive = Arc::new(AtomicBool::new(true));
@@ -942,8 +1084,11 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
         });
     }
 
-    if tokio::time::timeout(DIAL_TIMEOUT, est_rx).await.is_err() {
+    // No connection within the timeout (a refused dial also ends here:
+    // the swarm task reports only success), or that task is gone.
+    if !matches!(tokio::time::timeout(DIAL_TIMEOUT, est_rx).await, Ok(Ok(()))) {
         let _ = bye_tx.send(());
+        a.setup.dial.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
     let dial_ms = dial_started.elapsed().as_millis();
@@ -968,6 +1113,7 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
     .await;
     let Ok(Ok(info)) = handshake else {
         let _ = bye_tx.send(());
+        a.setup.handshake.fetch_add(1, Ordering::Relaxed);
         return 0;
     };
     tracing::debug!(
@@ -981,6 +1127,7 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
         // its bucket assignment would be wrong; bail politely.
         tracing::debug!(%peer_id, "overlay mismatch vs topology cache");
         let _ = bye_tx.send(());
+        a.setup.overlay_mismatch.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
     a.opened.fetch_add(1, Ordering::Relaxed);
@@ -1008,7 +1155,7 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
             alive,
             bye_tx,
             threshold_rx,
-            warm_lambda: None,
+            warm: None,
         },
     )
     .await
@@ -1023,7 +1170,8 @@ struct Established {
     alive: Arc<AtomicBool>,
     bye_tx: tokio::sync::oneshot::Sender<()>,
     threshold_rx: watch::Receiver<Option<U256>>,
-    warm_lambda: Option<u64>,
+    /// `None` on a connection that was just dialed.
+    warm: Option<Warm>,
 }
 
 /// Fetch + settle over an established connection, then park or close.
@@ -1037,32 +1185,12 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
         alive,
         bye_tx,
         threshold_rx,
-        warm_lambda,
+        warm,
     } = e;
     let known = a.peerstate.get(&remote_overlay);
-    let mut pacer = Pacer {
-        mirror: Arc::new(Mirror::default()),
-        threshold_rx,
-        lambda_ms: known.and_then(|k| k.lambda_ms).unwrap_or(DEFAULT_LAMBDA_MS),
-        unvalidated: VecDeque::new(),
-        rate: DEFAULT_RATE,
-        settled_units: 0,
-        // Resume any surplus this peer already holds for us (bee
-        // persists it): spendable immediately, no re-prepay.
-        prepaid: if a.prepay {
-            known.map_or(0, |k| k.surplus_units)
-        } else {
-            0
-        },
-        avg_price: 230_000,
-        last_refresh: None,
-        last_cheque: None,
-    };
     // The pacer keeps the connection's own threshold feed; a reused
-    // connection also reuses its measured λ.
-    if let Some(l) = warm_lambda {
-        pacer.lambda_ms = l;
-    }
+    // connection also reuses its measured λ and its unconsumed prepay.
+    let mut pacer = Pacer::start(threshold_rx, known.and_then(|k| k.lambda_ms), warm);
     let mut ctx = ConnCtx {
         control,
         peer_id,
@@ -1087,11 +1215,16 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
     // overlaps the remaining connection setup instead of freezing the
     // first seconds of flow (measured: ~10 s dead start per connection
     // when the prepay waited for the drive loop's first settle tick).
-    // Skip when reused surplus already covers a useful chunk of work.
-    if ctx.a.prepay && pacer.prepaid < 25 * 230_000 {
-        let units = 250u64 * 230_000;
-        if let Err(err) = emit_prepay(&mut ctx, &mut pacer, units).await {
-            tracing::debug!(peer=%peer_id, "initial prepay failed (drive loop will retry): {err}");
+    if ctx.a.prepay {
+        let units = opening_prepay_units(
+            ctx.a.pool.remaining(ctx.a.storer.prefix),
+            pacer.prepaid,
+            pacer.avg_price,
+        );
+        if units > 0 {
+            if let Err(err) = emit_prepay(&mut ctx, &mut pacer, units).await {
+                tracing::debug!(peer=%peer_id, "initial prepay failed (drive loop will retry): {err}");
+            }
         }
     }
 
@@ -1130,11 +1263,13 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
             a.zero_confirmed.fetch_add(1, Ordering::Relaxed);
         }
     }
+    // Prepaid and not consumed. It stays ours only while this
+    // connection stays open, and we count on it in the next fetch only
+    // if the peer has just confirmed that it sees no debt: a prepay it
+    // refused would otherwise come back as credit we do not have.
     let (debt_end, _) = pacer.mirror.snapshot();
-    let parked = pacer.prepaid.saturating_sub(debt_end);
-    if a.prepay {
-        a.surplus_parked.fetch_add(parked, Ordering::Relaxed);
-    }
+    let leftover = pacer.prepaid.saturating_sub(debt_end);
+    let carried = if confirmed { leftover } else { 0 };
     a.peerstate.record(
         &remote_overlay,
         &crate::peerstate::PeerObservation {
@@ -1142,7 +1277,6 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
             lambda_ms: measured_lambda,
             settled_units_delta: pacer.settled_units,
             service_cps_x10: rate_cps_x10,
-            surplus_units_abs: a.prepay.then_some(parked),
             clean_close: residual == 0 && confirmed,
         },
     );
@@ -1162,12 +1296,19 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
                         bye: bye_tx,
                         threshold_rx: pacer.threshold_rx.clone(),
                         lambda_ms: pacer.lambda_ms,
+                        surplus_units: carried,
                     },
                 );
+                a.surplus_kept.fetch_add(carried, Ordering::Relaxed);
+                a.surplus_forfeited
+                    .fetch_add(leftover - carried, Ordering::Relaxed);
                 return 0;
             }
         }
     }
+    // Hanging up (or already hung up on): bee zeroes our surplus at
+    // the next connect, so the leftover is spent for nothing.
+    a.surplus_forfeited.fetch_add(leftover, Ordering::Relaxed);
     let _ = bye_tx.send(());
     residual
 }
@@ -1181,7 +1322,8 @@ struct ConnCtx<'a> {
     alive: Arc<AtomicBool>,
 }
 
-/// Emit one PREPAY/top-up cheque for `units`: bee parks it as surplus.
+/// Emit one PREPAY/top-up cheque for `units`: bee books it as surplus
+/// (ours for as long as this connection stays open).
 /// No mirror credit — consumption shows as mirror debt against
 /// `pacer.prepaid`.
 async fn emit_prepay(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer, units: u64) -> Result<()> {
@@ -1427,13 +1569,15 @@ async fn drive(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> u64 {
             // Prepay/top-up toward: consumed + min(remaining work, one
             // slice). Converges to the exact consumed amount as the
             // bucket drains, so residue at close is ≈ 0.
-            let slice = pacer.avg_price.saturating_mul(250);
+            let slice = pacer.avg_price.saturating_mul(PREPAY_SLICE_CHUNKS);
             let remaining = (ctx.a.pool.remaining(ctx.a.storer.prefix)
                 + tasks.len()
                 + usize::from(pending.is_some())) as u64
                 * pacer.avg_price;
             let desired = debt + remaining.min(slice);
-            if cheque_due && desired > pacer.prepaid + pacer.avg_price.saturating_mul(10) {
+            if cheque_due
+                && desired > pacer.prepaid + pacer.avg_price.saturating_mul(PREPAY_TOPUP_MIN_CHUNKS)
+            {
                 let units = desired - pacer.prepaid;
                 if let Err(err) = emit_prepay(ctx, pacer, units).await {
                     tracing::debug!(peer=%ctx.peer_id, "prepay emit failed: {err}");
@@ -1474,5 +1618,92 @@ async fn drive(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> u64 {
             }
         }
         tokio::time::sleep(TICK).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn threshold_feed() -> watch::Receiver<Option<U256>> {
+        watch::channel(None).1
+    }
+
+    /// Bee zeroes balance and surplus at every connect: a new connection
+    /// must start with no credit and whatever λ we have on file.
+    #[test]
+    fn a_new_connection_starts_with_no_credit() {
+        let p = Pacer::start(threshold_feed(), Some(1_210), None);
+        assert_eq!(p.prepaid, 0);
+        assert_eq!(p.lambda_ms, 1_210);
+        assert_eq!(p.mirror.snapshot(), (0, 0));
+
+        let unknown = Pacer::start(threshold_feed(), None, None);
+        assert_eq!((unknown.prepaid, unknown.lambda_ms), (0, DEFAULT_LAMBDA_MS));
+    }
+
+    /// A connection that never closed still holds what it had not
+    /// consumed, and its own measured λ wins over the one on file.
+    #[test]
+    fn a_warm_connection_keeps_its_own_credit() {
+        let warm = Warm {
+            lambda_ms: 900,
+            surplus_units: 4_600_000,
+        };
+        let p = Pacer::start(threshold_feed(), Some(1_210), Some(warm));
+        assert_eq!(p.prepaid, 4_600_000);
+        assert_eq!(p.lambda_ms, 900);
+    }
+
+    #[test]
+    fn opening_prepay_is_sized_to_the_work() {
+        let price = DEFAULT_CHUNK_PRICE;
+        // Nothing to do, nothing to pay.
+        assert_eq!(opening_prepay_units(0, 0, price), 0);
+        // A small bucket: exactly its chunks, not a fixed slice.
+        assert_eq!(opening_prepay_units(1, 0, price), price);
+        assert_eq!(opening_prepay_units(2, 0, price), 2 * price);
+        // A big bucket: one slice, the drive loop tops up from there.
+        assert_eq!(opening_prepay_units(250, 0, price), 250 * price);
+        assert_eq!(opening_prepay_units(100_000, 0, price), 250 * price);
+        assert_eq!(opening_prepay_units(usize::MAX, 0, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn opening_prepay_counts_what_a_warm_connection_holds() {
+        let price = DEFAULT_CHUNK_PRICE;
+        // Enough already: no cheque.
+        assert_eq!(opening_prepay_units(40, 40 * price, price), 0);
+        assert_eq!(opening_prepay_units(40, 90 * price, price), 0);
+        // Short by ten chunks or less: left to the drive loop and the
+        // final sweep rather than a dust cheque.
+        assert_eq!(opening_prepay_units(40, 30 * price, price), 0);
+        assert_eq!(opening_prepay_units(40, 39 * price, price), 0);
+        // Short by more: pay the difference only.
+        assert_eq!(opening_prepay_units(40, 29 * price, price), 11 * price);
+        assert_eq!(opening_prepay_units(1_000, 30 * price, price), 220 * price);
+    }
+
+    #[test]
+    fn parked_surplus_of_an_empty_pool_is_zero() {
+        assert_eq!(parked_surplus_units(&ConnPool::default()), 0);
+    }
+
+    #[test]
+    fn setup_failures_add_up() {
+        let c = SetupCounters::default();
+        c.dial.fetch_add(30, Ordering::Relaxed);
+        c.handshake.fetch_add(2, Ordering::Relaxed);
+        c.overlay_mismatch.fetch_add(1, Ordering::Relaxed);
+        let f = c.snapshot();
+        assert_eq!(
+            f,
+            SetupFailures {
+                dial: 30,
+                handshake: 2,
+                overlay_mismatch: 1
+            }
+        );
+        assert_eq!(f.total(), 33);
     }
 }
