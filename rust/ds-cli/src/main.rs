@@ -4,6 +4,7 @@
 //! fallback (local bee node); the fast plane layers in from M2.
 
 mod crawl;
+mod csvout;
 mod fetchdirect;
 mod fund;
 mod growth_cmd;

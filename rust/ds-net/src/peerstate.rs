@@ -9,7 +9,10 @@
 //!   pacing headroom a reconnect gets — and ranks storers by earned
 //!   trust.
 //! - `lambda_ms`: measured cheque-validation latency (the peer's
-//!   on-chain RPC speed). Sets the exposure window; ranks storers.
+//!   on-chain RPC speed): how long the peer took to accept a cheque,
+//!   the slowest of its last connection, or the full wait if it left
+//!   one unanswered. Ranks storers. (Files written before 2026-12 hold
+//!   the figure as pseudosettle probes measured it.)
 //! - `settled_units`: lifetime units we settled with this peer (spend
 //!   audit + growth bookkeeping).
 //! - `last_ok_unix`: when we last closed a connection cleanly.

@@ -304,21 +304,31 @@ impl Conn {
 
     /// Emit a cheque for `units`, credit the mirror instantly (bee's
     /// `NotifyPaymentSent` semantics), track it as unvalidated.
+    ///
+    /// This experiment keeps its own pacing by a measured validation
+    /// time (λ is one of the things it measures), so it does not wait
+    /// for the storer's verdict as the scheduler does; the verdict is
+    /// logged when it comes in.
     async fn emit(&mut self, units: u64) -> Result<()> {
-        let outcome = emit_settlement_cheque(ChequeEmit {
-            control: &mut self.control,
-            peer_id: self.peer_id,
-            secret: &self.secret,
-            chequebook: self.chequebook,
-            beneficiary: self.beneficiary,
-            chain_id: self.chain_id,
-            debt_units: units,
-            ledger: &self.ledger,
-            issuable: self.issuable,
-            issued_plur: &self.issued_plur,
-            max_issue_plur: self.max_issue_plur,
-        })
+        let sent = emit_settlement_cheque(
+            ChequeEmit {
+                control: &mut self.control,
+                peer_id: self.peer_id,
+                secret: &self.secret,
+                chequebook: self.chequebook,
+                beneficiary: self.beneficiary,
+                chain_id: self.chain_id,
+                debt_units: units,
+                ledger: &self.ledger,
+                issuable: self.issuable,
+                issued_plur: &self.issued_plur,
+                max_issue_plur: self.max_issue_plur,
+            },
+            None,
+        )
         .await?;
+        let outcome = sent.outcome;
+        sent.verdict.report(self.peer_id, units, outcome.cumulative);
         self.acct.credit(units);
         self.cheques += 1;
         self.cheque_units += units;
@@ -339,20 +349,25 @@ impl Conn {
     /// mirror credit — consumption is tracked as mirror debt against
     /// `self.prepaid`.
     async fn prepay(&mut self, units: u64) -> Result<()> {
-        let outcome = emit_settlement_cheque(ChequeEmit {
-            control: &mut self.control,
-            peer_id: self.peer_id,
-            secret: &self.secret,
-            chequebook: self.chequebook,
-            beneficiary: self.beneficiary,
-            chain_id: self.chain_id,
-            debt_units: units,
-            ledger: &self.ledger,
-            issuable: self.issuable,
-            issued_plur: &self.issued_plur,
-            max_issue_plur: self.max_issue_plur,
-        })
+        let sent = emit_settlement_cheque(
+            ChequeEmit {
+                control: &mut self.control,
+                peer_id: self.peer_id,
+                secret: &self.secret,
+                chequebook: self.chequebook,
+                beneficiary: self.beneficiary,
+                chain_id: self.chain_id,
+                debt_units: units,
+                ledger: &self.ledger,
+                issuable: self.issuable,
+                issued_plur: &self.issued_plur,
+                max_issue_plur: self.max_issue_plur,
+            },
+            None,
+        )
         .await?;
+        let outcome = sent.outcome;
+        sent.verdict.report(self.peer_id, units, outcome.cumulative);
         self.prepaid = units;
         self.cheques += 1;
         self.cheque_units += units;

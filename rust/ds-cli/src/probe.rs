@@ -86,14 +86,14 @@ fn load_chunk_addresses(args: &ProbeArgs, overlay: &[u8; 32]) -> Result<Vec<[u8;
     Ok(selected)
 }
 
-fn median(sorted: &[u64]) -> u64 {
+pub(crate) fn median(sorted: &[u64]) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
     sorted[sorted.len() / 2]
 }
 
-fn percentile95(sorted: &[u64]) -> u64 {
+pub(crate) fn percentile95(sorted: &[u64]) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
@@ -218,6 +218,16 @@ pub async fn run(args: ProbeArgs) -> i32 {
         s.refresh_units,
         s.residual_debt_units
     );
+    let mut accept_ms = s.cheque_accept_ms.clone();
+    accept_ms.sort_unstable();
+    println!(
+        "cheque verdicts: {} accepted, {} refused, {} unanswered; accept time p50 {} ms, max {} ms",
+        s.cheques_accepted,
+        s.cheques_refused,
+        s.cheques_unanswered,
+        median(&accept_ms),
+        accept_ms.last().copied().unwrap_or(0)
+    );
     match &s.announced_threshold {
         Some(t) => println!("announced payment threshold: {t} PLUR"),
         None => println!("announced payment threshold: (none received)"),
@@ -244,21 +254,13 @@ fn append_csv(
     sorted_lat: &[u64],
 ) -> Result<(), String> {
     use std::io::Write;
-    if let Some(parent) = args.csv_out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let new = !args.csv_out.exists();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&args.csv_out)
-        .map_err(|e| e.to_string())?;
-    if new {
-        writeln!(file, "peer_overlay,requested,chunks_ok,chunks_err,bytes,wall_secs,mb_per_s,pipeline_depth,handshake_ms,lat_p50_ms,lat_p95_ms,cheques,cheque_units,cheque_plur,exchange_rate,refreshes,refresh_units,residual_debt_units,announced_threshold").map_err(|e| e.to_string())?;
-    }
+    let mut file = crate::csvout::open_for_append(
+        &args.csv_out,
+        "peer_overlay,requested,chunks_ok,chunks_err,bytes,wall_secs,mb_per_s,pipeline_depth,handshake_ms,lat_p50_ms,lat_p95_ms,cheques,cheque_units,cheque_plur,exchange_rate,refreshes,refresh_units,residual_debt_units,announced_threshold,cheques_accepted,cheques_refused,cheques_unanswered,accept_ms_max",
+    )?;
     writeln!(
         file,
-        "{},{requested},{},{},{},{:.2},{mbs:.4},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{requested},{},{},{},{:.2},{mbs:.4},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         hex::encode(report.remote_overlay),
         report.chunks_ok,
         report.chunks_err,
@@ -282,6 +284,15 @@ fn append_csv(
             .settlement
             .announced_threshold
             .map_or_else(String::new, |t| t.to_string()),
+        report.settlement.cheques_accepted,
+        report.settlement.cheques_refused,
+        report.settlement.cheques_unanswered,
+        report
+            .settlement
+            .cheque_accept_ms
+            .iter()
+            .max()
+            .map_or_else(String::new, ToString::to_string),
     )
     .map_err(|e| e.to_string())
 }

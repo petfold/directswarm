@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
+use crate::cheque::{cheque_sums, ChequeTrack, PendingVerdict, Settled};
 use crate::identity::Identity;
 
 /// Minimum spacing between pseudosettle refresh attempts (bee rejects
@@ -37,12 +38,11 @@ const SETTLE_TICK: Duration = Duration::from_millis(250);
 /// Wait after the BZZ handshake so bee's swap/pricing registration and
 /// threshold announcement land before we open retrieval streams.
 const POST_HANDSHAKE_SETTLE: Duration = Duration::from_secs(2);
-/// How long an emitted cheque stays "in flight" before we credit our
-/// own mirror: bee validates it with ~3 on-chain RPC calls (issuer,
-/// balance, paidOut against a public endpoint) before crediting its
-/// ledger, and until then bee's view of our debt is higher than ours.
-const CHEQUE_CREDIT_DELAY: Duration = Duration::from_millis(2500);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest wait for each step of sending a cheque before its verdict:
+/// the storer's settlement headers, and the write. Bee answers both at
+/// once; a stream that stalls here must not stall the connection.
+const CHEQUE_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ProbeTarget {
@@ -70,10 +70,22 @@ pub struct ProbeOptions {
 
 #[derive(Debug, Default, Clone)]
 pub struct SettlementSummary {
+    /// Cheques issued. Each ends as accepted, refused or unanswered.
     pub cheques_issued: u64,
-    /// Accounting units settled by cheques.
+    /// Cheques the storer accepted: it holds them and has credited them.
+    pub cheques_accepted: u64,
+    /// Cheques whose stream the storer reset, or that were lost with
+    /// the stream or the connection.
+    pub cheques_refused: u64,
+    /// Cheques the storer did not answer in time.
+    pub cheques_unanswered: u64,
+    /// Time from each accepted cheque's write to the storer's accept (ms).
+    pub cheque_accept_ms: Vec<u64>,
+    /// Accounting units settled by accepted cheques.
     pub cheque_units: u64,
-    /// Real PLUR moved by cheques (units × announced rate + deduction).
+    /// PLUR the cheques added to what the chequebook has promised
+    /// (units × announced rate + deduction; nothing for a cheque sent
+    /// again).
     pub cheque_plur: u128,
     /// Peer-announced exchange rate (PLUR per accounting unit) at the
     /// first cheque.
@@ -240,6 +252,9 @@ pub async fn probe_storer(
     let (hot_tx, hot_rx) = mpsc::channel::<HotHint>(16);
     let acct = Arc::new(Accounting::new().with_hot_hint(hot_tx));
     let fetch_done = Arc::new(tokio::sync::Notify::new());
+    // Set by the settlement loop once the storer has left too many
+    // cheques without an accept: nothing more is fetched from it.
+    let unpayable = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let settle = tokio::spawn(settlement_loop(SettleCtx {
         control: control.clone(),
         peer_id,
@@ -251,10 +266,10 @@ pub async fn probe_storer(
         ledger: ledger.clone(),
         issuable,
         max_issue_plur: opts.max_issue_plur,
-        issued_plur: 0,
-        pending_cheque_units: Arc::new(AtomicU64::new(0)),
+        issued_plur: AtomicU64::new(0),
         cheque_trigger,
         alive: alive.clone(),
+        unpayable: unpayable.clone(),
         hot_rx,
         done: fetch_done.clone(),
     }));
@@ -272,6 +287,7 @@ pub async fn probe_storer(
         let task_bytes = bytes.clone();
         let task_lock = reserve_lock.clone();
         let task_alive = alive.clone();
+        let task_unpayable = unpayable.clone();
         let storer_overlay = target.overlay;
         tasks.spawn(async move {
             let _permit = permit;
@@ -284,6 +300,15 @@ pub async fn probe_storer(
                 if !task_alive.load(Ordering::Relaxed) {
                     return Err(format!(
                         "chunk {}: connection closed before reserve",
+                        hex::encode(addr)
+                    ));
+                }
+                // Nothing will lower the debt any more, so the wait
+                // below would never end; and a storer that can't be
+                // paid is not used.
+                if task_unpayable.load(Ordering::Relaxed) {
+                    return Err(format!(
+                        "chunk {}: not fetched, the storer accepted no cheque",
                         hex::encode(addr)
                     ));
                 }
@@ -838,23 +863,46 @@ struct SettleCtx {
     issuable: U256,
     max_issue_plur: u64,
     /// PLUR issued as cheques so far this run (spend-guard state).
-    issued_plur: u128,
-    /// Units covered by emitted-but-not-yet-credited cheques.
-    pending_cheque_units: Arc<AtomicU64>,
+    issued_plur: AtomicU64,
     /// Debt (units) at which to emit a cheque = `reserve_cap` / 2.
     cheque_trigger: u64,
     /// Connection liveness; settlement stops when the peer hangs up.
     alive: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised here once paying has stopped; the fetch side then stops.
+    unpayable: Arc<std::sync::atomic::AtomicBool>,
     hot_rx: mpsc::Receiver<HotHint>,
     done: Arc<tokio::sync::Notify>,
 }
 
-/// Keep the connection settled: pseudosettle refresh on cadence, SWAP
-/// cheque whenever residual debt crosses the trigger, and a final
-/// sweep that cheques the remainder down to zero before hanging up.
+impl SettleCtx {
+    /// Debt in our mirror. A cheque lowers it only once the storer has
+    /// accepted it, so this never runs ahead of the storer's own view.
+    fn debt(&self) -> u64 {
+        self.acct
+            .debug_snapshot(&self.peer_id)
+            .map_or(0, |(balance, _reserved)| balance)
+    }
+
+    /// A verdict came in: an accepted cheque is credit, anything else
+    /// leaves the debt where it was.
+    fn apply(&self, summary: &mut SettlementSummary, settled: &Settled) {
+        if settled.credit_units > 0 {
+            self.acct.credit(self.peer_id, settled.credit_units);
+            summary.cheque_units += settled.credit_units;
+        }
+    }
+}
+
+/// Keep the connection settled: pseudosettle refresh on cadence, a SWAP
+/// cheque whenever the debt crosses the trigger, and a final sweep that
+/// cheques the remainder down to zero before hanging up. A cheque
+/// lowers the debt once the storer has accepted it, and not before.
 #[allow(clippy::too_many_lines)]
 async fn settlement_loop(mut ctx: SettleCtx) -> Result<SettlementSummary> {
     let mut summary = SettlementSummary::default();
+    // One cheque out at a time; its verdict decides what happens next
+    // (see `crate::cheque`).
+    let mut cheques = ChequeTrack::new(ctx.peer_id);
     let mut last_refresh: Option<Instant> = None;
     let mut finishing = false;
     loop {
@@ -867,26 +915,32 @@ async fn settlement_loop(mut ctx: SettleCtx) -> Result<SettlementSummary> {
                 () = ctx.done.notified() => { finishing = true; }
             }
         }
+        if let Some(settled) = cheques.poll() {
+            ctx.apply(&mut summary, &settled);
+        }
+        if cheques.gave_up() {
+            ctx.unpayable.store(true, Ordering::Relaxed);
+        }
         // If the peer disconnected, further settlement is impossible;
-        // record whatever debt is outstanding and stop.
+        // record whatever debt is outstanding and stop. The stream of a
+        // cheque that was out ended with the connection, so its verdict
+        // is in or about to be.
         if !ctx.alive.load(Ordering::Relaxed) {
-            let balance = ctx
-                .acct
-                .debug_snapshot(&ctx.peer_id)
-                .map_or(0, |(balance, _reserved)| balance);
-            summary.residual_debt_units =
-                balance.saturating_sub(ctx.pending_cheque_units.load(Ordering::Relaxed));
+            if let Some(settled) = cheques.wait(Duration::from_millis(500)).await {
+                ctx.apply(&mut summary, &settled);
+            }
+            summary.residual_debt_units = ctx.debt();
             break;
         }
-        let debt = ctx
-            .acct
-            .debug_snapshot(&ctx.peer_id)
-            .map_or(0, |(balance, _reserved)| balance);
 
         // Refresh first — the free-tier allowance is part of the
-        // protocol and bee expects the cadence.
+        // protocol and bee expects the cadence. Not while a cheque is
+        // out: bee still counts the debt that cheque pays, and a
+        // refresh would pay part of it a second time. And not after a
+        // cheque that was not accepted: that debt is paid by the retry
+        // or it stays unpaid and is reported.
         let refresh_due = last_refresh.is_none_or(|at| at.elapsed() >= REFRESH_MIN_INTERVAL);
-        if debt > 0 && refresh_due {
+        if cheques.clean() && ctx.debt() > 0 && refresh_due {
             match ant_p2p::pseudosettle::refresh_peer(&mut ctx.control, ctx.peer_id).await {
                 Ok(ok) if ok.accepted > 0 => {
                     ctx.acct.credit(ctx.peer_id, ok.accepted);
@@ -899,47 +953,38 @@ async fn settlement_loop(mut ctx: SettleCtx) -> Result<SettlementSummary> {
             last_refresh = Some(Instant::now());
         }
 
-        // Effective debt excludes cheques already emitted but not yet
-        // credited to the mirror: bee validates a cheque with ~3
-        // on-chain RPC calls before applying the credit, so for that
-        // window bee's ledger is HIGHER than ours. Crediting instantly
-        // let the pipeline consume the freed headroom and push bee past
-        // its disconnect limit — measured in probe run 2 (disconnect
-        // ~200 ms after emit). We therefore credit after
-        // CHEQUE_CREDIT_DELAY and never double-count in-flight cheques.
-        let debt = ctx
-            .acct
-            .debug_snapshot(&ctx.peer_id)
-            .map_or(0, |(balance, _reserved)| balance);
-        let pending = ctx.pending_cheque_units.load(Ordering::Relaxed);
-        let effective_debt = debt.saturating_sub(pending);
-        let should_cheque = if finishing {
-            effective_debt > 0
-        } else {
-            effective_debt >= ctx.cheque_trigger
-        };
+        // A cheque goes out for the whole debt, and the mirror keeps
+        // that debt until the storer has accepted the cheque: bee
+        // checks a cheque against the chain before it credits it, and
+        // for that long its view of our debt is the old one. Crediting
+        // at once let the pipeline use headroom that bee had not given
+        // yet and pushed it past its disconnect limit (probe run 2:
+        // disconnect ~200 ms after the cheque).
+        let debt = ctx.debt();
+        let should_cheque = cheques.ready()
+            && if finishing {
+                debt > 0
+            } else {
+                debt >= ctx.cheque_trigger
+            };
         if should_cheque {
-            let debt = effective_debt;
-            match emit_cheque_at_rate(&mut ctx, debt).await {
+            let sent = cheques
+                .send(ChequeEmit {
+                    control: &mut ctx.control,
+                    peer_id: ctx.peer_id,
+                    secret: &ctx.secret,
+                    chequebook: ctx.chequebook,
+                    beneficiary: ctx.beneficiary,
+                    chain_id: ctx.chain_id,
+                    debt_units: debt,
+                    ledger: &ctx.ledger,
+                    issuable: ctx.issuable,
+                    issued_plur: &ctx.issued_plur,
+                    max_issue_plur: ctx.max_issue_plur,
+                })
+                .await;
+            match sent {
                 Ok(outcome) => {
-                    if finishing {
-                        // Nothing reserves any more; apply directly so
-                        // the residual check below sees the truth.
-                        ctx.acct.credit(ctx.peer_id, debt);
-                    } else {
-                        ctx.pending_cheque_units.fetch_add(debt, Ordering::Relaxed);
-                        let acct = ctx.acct.clone();
-                        let pending = ctx.pending_cheque_units.clone();
-                        let peer = ctx.peer_id;
-                        tokio::spawn(async move {
-                            tokio::time::sleep(CHEQUE_CREDIT_DELAY).await;
-                            acct.credit(peer, debt);
-                            pending.fetch_sub(debt, Ordering::Relaxed);
-                        });
-                    }
-                    summary.cheques_issued += 1;
-                    summary.cheque_units += debt;
-                    summary.cheque_plur += outcome.plur;
                     if summary.exchange_rate.is_none() {
                         summary.exchange_rate = Some(outcome.rate);
                     }
@@ -947,43 +992,104 @@ async fn settlement_loop(mut ctx: SettleCtx) -> Result<SettlementSummary> {
                         units = debt,
                         plur = %outcome.plur_u256,
                         cumulative = %outcome.cumulative,
-                        "cheque emitted at announced rate"
+                        "cheque sent at announced rate"
                     );
                 }
-                Err(err) => {
-                    if finishing {
-                        summary.residual_debt_units = debt;
-                        tracing::warn!("final cheque failed, residual debt {debt} units: {err}");
-                        break;
-                    }
-                    tracing::warn!("cheque emit failed: {err}");
-                }
+                Err(err) => tracing::warn!("cheque not sent: {err:#}"),
             }
         }
 
-        if finishing {
-            let balance = ctx
-                .acct
-                .debug_snapshot(&ctx.peer_id)
-                .map_or(0, |(balance, _reserved)| balance);
-            let residual = balance.saturating_sub(ctx.pending_cheque_units.load(Ordering::Relaxed));
-            if residual == 0 || summary.residual_debt_units > 0 {
+        // Done once no cheque is out and either nothing is owed, or the
+        // storer has left too many cheques without an accept.
+        if finishing && !cheques.busy() {
+            let residual = ctx.debt();
+            if residual == 0 || cheques.gave_up() {
+                if residual > 0 {
+                    tracing::warn!(
+                        "residual debt {residual} units: the storer accepted no cheque for it"
+                    );
+                }
                 summary.residual_debt_units = residual;
                 break;
             }
             // Loop once more to sweep what's left.
         }
     }
+    cheques.abandon();
+    let tally = cheques.tally;
+    summary.cheques_issued = tally.issued;
+    summary.cheque_plur = tally.issued_plur;
+    summary.cheques_accepted = tally.accepted;
+    summary.cheques_refused = tally.refused;
+    summary.cheques_unanswered = tally.unanswered;
+    summary.cheque_accept_ms = tally.accept_ms;
     Ok(summary)
 }
 
+/// What one cheque did to the books.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RateEmitOutcome {
-    /// PLUR moved by this cheque (units × rate + deduction).
+    /// PLUR this cheque added to what the chequebook has promised the
+    /// storer: units × rate + deduction, or less (down to nothing) for
+    /// a cheque sent again after one that was not accepted.
     pub plur: u128,
     pub plur_u256: U256,
     pub rate: u128,
     pub cumulative: U256,
+    /// The cumulative the cheque was built on.
+    pub built_on: U256,
+    /// Accounting units the storer credits if it accepts the cheque.
+    pub credit_units: u64,
 }
+
+/// A cheque that was written, and the storer's verdict on it to come.
+pub(crate) struct ChequeSent {
+    pub outcome: RateEmitOutcome,
+    pub verdict: PendingVerdict,
+}
+
+/// Why no cheque is out after [`emit_settlement_cheque`].
+#[derive(Debug)]
+pub(crate) enum EmitError {
+    /// No cheque was issued: nothing changed.
+    NotIssued(anyhow::Error),
+    /// The cheque is recorded as issued, but writing it failed. The
+    /// storer may hold what was written of it.
+    Unsent {
+        outcome: Box<RateEmitOutcome>,
+        why: anyhow::Error,
+    },
+}
+
+impl std::fmt::Display for EmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotIssued(why) => write!(f, "{why:#}"),
+            Self::Unsent { outcome, why } => write!(
+                f,
+                "write cheque (recorded as issued at cumulative {}: the peer may hold it): {why:#}",
+                outcome.cumulative
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EmitError {}
+
+/// Our own limits leave no room for a cheque of this amount: the run's
+/// spend cap, or what the chequebook holds. Nothing reached the storer,
+/// and a smaller amount may still fit. Carried inside
+/// [`EmitError::NotIssued`]; find it with `downcast_ref`.
+#[derive(Debug)]
+pub(crate) struct OverBudget(pub String);
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverBudget {}
 
 /// Inputs to [`emit_settlement_cheque`] — the money-critical wire path,
 /// shared by the M2 probe and the M4 scheduler.
@@ -1011,125 +1117,145 @@ pub(crate) struct ChequeEmit<'a> {
 /// proved bee then sees unsettled debt and disconnects.
 /// [`ant_p2p::swap::write_cheque`] sends it in bee's JSON shape (the
 /// unquoted `CumulativePayout` we found missing in M2 is fixed upstream,
-/// ant #121). Guards: the cached invariant (cumulative ≤ issuable) and
-/// a global PLUR spend cap, reserved before signing.
+/// ant #121). Guards: the chequebook's ceiling (all its cheques
+/// together ≤ what it can pay) and a global PLUR spend cap, reserved
+/// before signing.
+///
+/// The cumulative is the amount on top of `build_on`, never below the
+/// ledger's issued cumulative; `None` builds on the issued cumulative
+/// itself ([`cheque_sums`]). A connection passes the base of its last
+/// cheque while that cheque is not accepted, so that a retry is the
+/// same cheque again and not a second payment
+/// ([`crate::cheque::ChequeTrack`] does this). Only what a cheque adds
+/// to the issued cumulative counts against the spend cap.
 ///
 /// Ordering follows `write_cheque`'s contract: the cumulative is
 /// recorded as issued BEFORE the write, because the receiver may hold
-/// the cheque even if the write fails halfway. Reusing that cumulative
-/// for a smaller later cheque would be refused (not increasing). Now a
-/// failed write costs at worst one cheque's amount of overpayment (if
-/// the peer did get it, the debt it settled is paid again by the next
-/// cheque; if not, the next cheque carries it), never a refused cheque.
-/// Only failures before the record release the spend reservation.
+/// the cheque even if the write fails halfway. Only failures before
+/// the record release the spend reservation
+/// ([`EmitError::NotIssued`]); a failed write is [`EmitError::Unsent`].
 ///
-/// We still close our half straight after the write, as before the
-/// migration; upstream's `await_processed` (refused-cheque verdicts,
-/// read off bee's FIN-vs-RST ending) is not adopted here yet.
-pub(crate) async fn emit_settlement_cheque(e: ChequeEmit<'_>) -> Result<RateEmitOutcome> {
+/// Our half of the stream stays open after the write: the returned
+/// [`PendingVerdict`] reads the storer's verdict off the stream's end
+/// (upstream's `await_processed`: bee closes cleanly once it has
+/// credited the cheque and resets on any failure) and then finishes the
+/// stream. The cheque counts as paid only once that verdict is an
+/// accept.
+pub(crate) async fn emit_settlement_cheque(
+    e: ChequeEmit<'_>,
+    build_on: Option<U256>,
+) -> Result<ChequeSent, EmitError> {
     use std::sync::atomic::Ordering;
-    let (mut stream, rates) = ant_p2p::swap::open_settlement(e.control, e.peer_id)
-        .await
-        .map_err(|err| anyhow!("open settlement: {err}"))?;
+    let not_issued = |why: anyhow::Error| EmitError::NotIssued(why);
+    let (mut stream, rates) = tokio::time::timeout(
+        CHEQUE_STEP_TIMEOUT,
+        ant_p2p::swap::open_settlement(e.control, e.peer_id),
+    )
+    .await
+    .map_err(|_| not_issued(anyhow!("open settlement: no answer")))?
+    .map_err(|err| not_issued(anyhow!("open settlement: {err}")))?;
     let (rate, deduction) = (rates.exchange_rate, rates.deduction);
     if rate.is_zero() {
-        bail!("peer announced a zero exchange rate");
+        return Err(not_issued(anyhow!("peer announced a zero exchange rate")));
     }
     // deduction goes to zero once the peer has recorded a cheque from
     // us — seeing it stay non-zero on a later cheque means the earlier
     // one was never accepted (how the quoted-JSON bug was caught).
     tracing::debug!(%rate, %deduction, "swap headers received");
 
-    let plur = rates
-        .cheque_amount(e.debt_units)
-        .ok_or_else(|| anyhow!("cheque amount overflow"))?;
-    let plur_u128 = u128::try_from(plur).map_err(|_| anyhow!("cheque amount exceeds u128"))?;
-    let plur_u64 = u64::try_from(plur_u128).unwrap_or(u64::MAX);
-
-    // Reserve against the global spend cap before doing anything
-    // irreversible; release on any failure before the record below.
-    let before = e.issued_plur.fetch_add(plur_u64, Ordering::SeqCst);
-    if before.saturating_add(plur_u64) > e.max_issue_plur {
-        e.issued_plur.fetch_sub(plur_u64, Ordering::SeqCst);
-        bail!(
-            "spend guard: cheque of {plur} PLUR would exceed max_issue_plur={}",
-            e.max_issue_plur
-        );
+    let issued = e.ledger.cumulative_for(&e.beneficiary);
+    let sums = cheque_sums(issued, build_on, e.debt_units, rate, deduction).ok_or_else(|| {
+        not_issued(anyhow!(
+            "no cheque for {} units at rate {rate} + {deduction} on cumulative {issued} (base {build_on:?})",
+            e.debt_units
+        ))
+    })?;
+    let cumulative = sums.cumulative;
+    // What the chequebook can pay in all is a ceiling for the sum over
+    // every storer, not for one storer's cumulative. (Until 2026-12-11
+    // this compared the one cumulative with it: runs whose caps added up
+    // to more than the chequebook holds could issue cheques that bounce.)
+    // Looked at here before anything is signed; the record below is what
+    // holds when two connections issue at once.
+    let over_ceiling = |total: U256| {
+        not_issued(anyhow::Error::new(OverBudget(format!(
+            "the chequebook can pay {} PLUR in all and its cheques would come to {total}: no room for one adding {} — it needs a deposit",
+            e.issuable, sums.adds
+        ))))
+    };
+    let promised = e.ledger.totals().1;
+    if promised.saturating_add(sums.adds) > e.issuable {
+        return Err(over_ceiling(promised.saturating_add(sums.adds)));
     }
+    let adds =
+        u128::try_from(sums.adds).map_err(|_| not_issued(anyhow!("cheque amount exceeds u128")))?;
+    let adds_u64 = u64::try_from(adds).unwrap_or(u64::MAX);
 
-    let prepared = (|| {
-        let prev = e.ledger.cumulative_for(&e.beneficiary);
-        let cumulative = prev
-            .checked_add(plur)
-            .ok_or_else(|| anyhow!("cumulative overflow"))?;
-        if cumulative > e.issuable {
-            bail!(
-                "cached invariant: cumulative {cumulative} would exceed issuable {} — chequebook needs a deposit",
-                e.issuable
-            );
-        }
-        let signed = ant_p2p::swap::issue_cheque(
-            e.secret,
-            e.chequebook,
-            e.beneficiary,
-            cumulative,
-            e.chain_id,
-        )?;
-        Ok::<_, anyhow::Error>((cumulative, signed))
-    })();
-    let (cumulative, signed) = match prepared {
-        Ok(p) => p,
+    // Reserve what the cheque adds against the global spend cap before
+    // doing anything irreversible; release on any failure before the
+    // record below.
+    let before = e.issued_plur.fetch_add(adds_u64, Ordering::SeqCst);
+    if before.saturating_add(adds_u64) > e.max_issue_plur {
+        e.issued_plur.fetch_sub(adds_u64, Ordering::SeqCst);
+        return Err(not_issued(anyhow::Error::new(OverBudget(format!(
+            "spend guard: cheque adding {adds} PLUR would exceed max_issue_plur={}",
+            e.max_issue_plur
+        )))));
+    }
+    let signed = match ant_p2p::swap::issue_cheque(
+        e.secret,
+        e.chequebook,
+        e.beneficiary,
+        cumulative,
+        e.chain_id,
+    ) {
+        Ok(signed) => signed,
         Err(err) => {
-            e.issued_plur.fetch_sub(plur_u64, Ordering::SeqCst);
-            return Err(err);
+            e.issued_plur.fetch_sub(adds_u64, Ordering::SeqCst);
+            return Err(not_issued(err.into()));
         }
     };
-
-    // Counted as issued from here on (see the ordering note above).
-    e.ledger.record_issued(&e.beneficiary, cumulative);
-    ant_p2p::swap::write_cheque(&mut stream, &signed)
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "write cheque (recorded as issued: the peer may hold it; if not, \
-                 the next cheque carries its amount): {err}"
-            )
-        })?;
-    let _ = stream.close().await;
-    Ok(RateEmitOutcome {
-        plur: plur_u128,
-        plur_u256: plur,
+    let outcome = RateEmitOutcome {
+        plur: adds,
+        plur_u256: sums.adds,
         rate: u128::try_from(rate).unwrap_or(u128::MAX),
         cumulative,
-    })
-}
+        built_on: sums.built_on,
+        credit_units: sums.credit_units,
+    };
 
-/// M2 probe wrapper: adapt `SettleCtx` to [`emit_settlement_cheque`]
-/// with a per-run (single-peer) spend counter.
-async fn emit_cheque_at_rate(ctx: &mut SettleCtx, debt_units: u64) -> Result<RateEmitOutcome> {
-    use std::sync::atomic::Ordering;
-    let issued =
-        std::sync::atomic::AtomicU64::new(u64::try_from(ctx.issued_plur).unwrap_or(u64::MAX));
-    let outcome = emit_settlement_cheque(ChequeEmit {
-        control: &mut ctx.control,
-        peer_id: ctx.peer_id,
-        secret: &ctx.secret,
-        chequebook: ctx.chequebook,
-        beneficiary: ctx.beneficiary,
-        chain_id: ctx.chain_id,
-        debt_units,
-        ledger: &ctx.ledger,
-        issuable: ctx.issuable,
-        issued_plur: &issued,
-        max_issue_plur: ctx.max_issue_plur,
-    })
-    .await?;
-    ctx.issued_plur = u128::from(issued.load(Ordering::SeqCst));
-    Ok(RateEmitOutcome {
-        plur: outcome.plur,
-        plur_u256: outcome.plur_u256,
-        rate: outcome.rate,
-        cumulative: outcome.cumulative,
+    // Counted as issued from here on (see the ordering note above),
+    // if the chequebook can pay it.
+    if let Err(total) = e
+        .ledger
+        .record_issued_within(&e.beneficiary, cumulative, e.issuable)
+    {
+        e.issued_plur.fetch_sub(adds_u64, Ordering::SeqCst);
+        return Err(over_ceiling(total));
+    }
+    let written = tokio::time::timeout(
+        CHEQUE_STEP_TIMEOUT,
+        ant_p2p::swap::write_cheque(&mut stream, &signed),
+    )
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return Err(EmitError::Unsent {
+                outcome: Box::new(outcome),
+                why: anyhow!("{err}"),
+            })
+        }
+        Err(_) => {
+            return Err(EmitError::Unsent {
+                outcome: Box::new(outcome),
+                why: anyhow!("the write did not finish"),
+            })
+        }
+    }
+    Ok(ChequeSent {
+        outcome,
+        verdict: PendingVerdict::watch(ant_p2p::swap::await_processed(stream)),
     })
 }
 

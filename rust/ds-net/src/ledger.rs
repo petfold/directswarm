@@ -47,13 +47,17 @@
 //! its journal now carries all three, and a delivery adds a line with
 //! the confirmed figure alone. Upstream builds the next cheque on the
 //! confirmed figure, never below the issued one. We keep no confirmed
-//! figure: every cheque here builds on the ISSUED cumulative, which is
-//! upstream's floor too, so the issued sections are all this ledger
-//! needs. Our own chequebook's side figures are checked like any entry
-//! and otherwise left out; our rewrite of the flat map drops them, and
-//! upstream then counts each of those beneficiaries as confirmed up to
-//! its issued cumulative, which is what this client assumed when it
-//! paid them.
+//! figure on disk. A connection knows which of its own cheques the
+//! storer accepted, and it builds a retry on the base of the cheque
+//! that was not accepted, never below the issued cumulative
+//! (`crate::cheque`). That knowledge ends with the connection: a new
+//! connection builds on the ISSUED cumulative, which is upstream's
+//! floor too. So the issued sections are all this ledger needs. Our own
+//! chequebook's side figures are checked like any entry and otherwise
+//! left out; our rewrite of the flat map drops them, and upstream then
+//! counts each of those beneficiaries as confirmed up to its issued
+//! cumulative, which is what a new connection of this client assumes
+//! too.
 //!
 //! So if upstream ant ever opens our file, our bare keys come back
 //! sectioned and the newest cheques may sit only in its journal. The
@@ -81,6 +85,18 @@ pub struct FastLedger {
     path: PathBuf,
     map: Mutex<HashMap<String, U256>>,
     dirty: Arc<AtomicBool>,
+    /// One writer of the file at a time, and each takes its picture of
+    /// the map while it holds this. So the file never goes back to an
+    /// older picture, and two writers never share the temporary file.
+    /// (Until 2026-12-11 the background writer and `flush` could
+    /// overlap: the one with the older picture could rename last, with
+    /// nothing left marked as unwritten, or a rename found the
+    /// temporary file gone.)
+    writing: Mutex<()>,
+    /// Test only: the background writer waits this long between its
+    /// picture and its write.
+    #[cfg(test)]
+    slow_background_ms: std::sync::atomic::AtomicU64,
 }
 
 impl FastLedger {
@@ -101,6 +117,9 @@ impl FastLedger {
             path,
             map: Mutex::new(map),
             dirty: Arc::new(AtomicBool::new(false)),
+            writing: Mutex::new(()),
+            #[cfg(test)]
+            slow_background_ms: std::sync::atomic::AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&ledger);
         tokio::spawn(async move {
@@ -108,12 +127,8 @@ impl FastLedger {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let Some(l) = weak.upgrade() else { break };
                 if l.dirty.swap(false, Ordering::SeqCst) {
-                    let snapshot = l.snapshot();
-                    let path = l.path.clone();
                     let dirty = l.dirty.clone();
-                    drop(l);
-                    let res =
-                        tokio::task::spawn_blocking(move || persist_map(&path, &snapshot)).await;
+                    let res = tokio::task::spawn_blocking(move || l.write_out(true)).await;
                     if !matches!(res, Ok(Ok(()))) {
                         // Try again next tick rather than losing state.
                         dirty.store(true, Ordering::SeqCst);
@@ -144,6 +159,42 @@ impl FastLedger {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
+    /// Record `beneficiary` → `new_cumulative`, unless everything this
+    /// chequebook has promised would then come to more than `ceiling`:
+    /// what the chequebook can pay in all, its balance plus what was
+    /// cashed. Beyond that a cheque bounces. Checked and recorded under
+    /// one lock, so two connections can not both take the last room.
+    ///
+    /// # Errors
+    /// Nothing was recorded. The error is what the promises would have
+    /// come to.
+    pub fn record_issued_within(
+        &self,
+        beneficiary: &[u8; 20],
+        new_cumulative: U256,
+        ceiling: U256,
+    ) -> Result<(), U256> {
+        let key = hex::encode(beneficiary);
+        // A poisoned lock: the books can't be read, so nothing is issued.
+        let mut g = self.map.lock().map_err(|_| U256::MAX)?;
+        let others = g
+            .iter()
+            .filter(|(k, _)| **k != key)
+            .fold(U256::zero(), |acc, (_, v)| acc.saturating_add(*v));
+        // What is on record never goes down: a signed cheque stays a
+        // promise.
+        let held = g.get(&key).copied().unwrap_or_default();
+        let recorded = new_cumulative.max(held);
+        let total = others.saturating_add(recorded);
+        if total > ceiling {
+            return Err(total);
+        }
+        g.insert(key, recorded);
+        drop(g);
+        self.dirty.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// How many beneficiaries hold a cheque of ours, and the sum of
     /// their cumulatives: everything this chequebook has promised.
     #[must_use]
@@ -156,20 +207,51 @@ impl FastLedger {
         })
     }
 
-    fn snapshot(&self) -> Vec<(String, U256)> {
-        self.map.lock().map_or_else(
-            |_| Vec::new(),
-            |g| g.iter().map(|(k, v)| (k.clone(), *v)).collect(),
-        )
+    /// `None`: the map's lock is poisoned, so there is no picture to
+    /// write. (An empty one must never reach the file: it would restart
+    /// every cumulative at zero.)
+    fn snapshot(&self) -> Option<Vec<(String, U256)>> {
+        self.map
+            .lock()
+            .ok()
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), *v)).collect())
+    }
+
+    /// The map as it is now, to the file: one writer at a time, the
+    /// picture taken by the writer whose turn it is. `background` says
+    /// who is writing; only a test looks at it.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn write_out(&self, background: bool) -> std::io::Result<()> {
+        // A writer that panicked left nothing that the next one does
+        // not write anew.
+        let _one_at_a_time = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.snapshot().ok_or_else(|| {
+            std::io::Error::other("the cheque ledger's lock is poisoned: its file is left as it is")
+        })?;
+        #[cfg(test)]
+        if background {
+            std::thread::sleep(Duration::from_millis(
+                self.slow_background_ms.load(Ordering::Relaxed),
+            ));
+        }
+        persist_map(&self.path, &snapshot)
     }
 
     /// Persist synchronously (run end / final sweep done).
     ///
     /// # Errors
-    /// Propagates the file write/rename error.
+    /// Propagates the file write/rename error. What was not written
+    /// stays marked: the background writer tries again.
     pub fn flush(&self) -> std::io::Result<()> {
         self.dirty.store(false, Ordering::SeqCst);
-        persist_map(&self.path, &self.snapshot())
+        let res = self.write_out(false);
+        if res.is_err() {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        res
     }
 }
 
@@ -343,6 +425,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The background writer is slow, and a flush with a newer picture
+    /// comes while it is at work: the file must end with the newer one.
+    /// (Until 2026-12-11 the slow writer renamed last: the newest
+    /// cheque was not on file, and nothing was marked as unwritten.)
+    #[tokio::test]
+    async fn the_file_never_goes_back_to_an_older_picture() {
+        let dir = fresh_dir("order");
+        let path = dir.join("outbound-cheques.json");
+        let l = FastLedger::open(path.clone(), &CB).unwrap();
+        let a = [0xa1u8; 20];
+        l.slow_background_ms.store(400, Ordering::Relaxed);
+        l.record_issued(&a, U256::from(1u64));
+        // The background writer wakes every 200 ms: by now it has its
+        // picture (cumulative 1) and is waiting to write it.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        l.record_issued(&a, U256::from(2u64));
+        let l2 = l.clone();
+        tokio::task::spawn_blocking(move || l2.flush())
+            .await
+            .unwrap()
+            .unwrap();
+        // Everything that was on its way has landed.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let on_file = load_map(&path, &CB).unwrap();
+        assert_eq!(
+            on_file.get(&hex::encode(a)).copied(),
+            Some(U256::from(2u64))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the chequebook can pay is a ceiling for all its cheques
+    /// together. (Until 2026-12-11 each storer's cumulative was compared
+    /// with it alone.)
+    #[tokio::test]
+    async fn the_ceiling_counts_every_storers_cheques() {
+        let dir = fresh_dir("ceiling");
+        let l = FastLedger::open(dir.join("outbound-cheques.json"), &CB).unwrap();
+        let (a, b) = ([0xa1u8; 20], [0xb2u8; 20]);
+        let ceiling = U256::from(1_000u64);
+        assert_eq!(
+            l.record_issued_within(&a, U256::from(600u64), ceiling),
+            Ok(())
+        );
+        // 500 alone is under the ceiling; 600 + 500 is not.
+        assert_eq!(
+            l.record_issued_within(&b, U256::from(500u64), ceiling),
+            Err(U256::from(1_100u64))
+        );
+        assert_eq!(l.cumulative_for(&b), U256::zero(), "nothing was recorded");
+        assert_eq!(l.totals(), (1, U256::from(600u64)));
+        // A storer's higher cumulative counts by what it adds.
+        assert_eq!(
+            l.record_issued_within(&a, U256::from(1_000u64), ceiling),
+            Ok(())
+        );
+        assert_eq!(
+            l.record_issued_within(&b, U256::from(1u64), ceiling),
+            Err(U256::from(1_001u64))
+        );
+        // A cheque sent again adds nothing.
+        assert_eq!(
+            l.record_issued_within(&a, U256::from(1_000u64), ceiling),
+            Ok(())
+        );
+        assert_eq!(l.totals(), (1, U256::from(1_000u64)));
+        // What is on record never goes down.
+        assert_eq!(
+            l.record_issued_within(&a, U256::from(400u64), ceiling),
+            Ok(())
+        );
+        assert_eq!(l.cumulative_for(&a), U256::from(1_000u64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

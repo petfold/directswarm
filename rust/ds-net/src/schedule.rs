@@ -11,14 +11,15 @@
 //!    threshold T. Bee grows T with settled volume (+lightRefreshRate
 //!    per checkpoint, verified in source and live) and re-announces
 //!    upgrades mid-connection, so throughput rises as we pay.
-//! 2. **λ-aware exposure control** (the probe's ceiling algorithm):
-//!    bee's worst-case ledger view — our mirror debt + reserved +
-//!    cheques emitted within the validation window — is kept
-//!    ≤ 1.05 × T, safely under bee's 1.25 × T disconnect limit.
-//!    λ (per-peer cheque-validation latency) comes from the persisted
-//!    peer-state cache, or is measured inline once on first contact
-//!    (sweep cheque + small pseudosettle probes), or defaults
-//!    conservatively.
+//! 2. **Exposure control by the storer's own verdict.** A cheque
+//!    counts as credit only once the storer has accepted it: bee ends
+//!    the cheque stream cleanly only after it has credited the cheque
+//!    (see [`crate::cheque`]). Until then the debt it pays stays in our
+//!    mirror, so bee's worst-case ledger view — our mirror debt +
+//!    reserved — is kept ≤ accepted credit + 1.05 × T, safely under
+//!    bee's 1.25 × T disconnect limit. One cheque is out at a time.
+//!    (Until 2026-12 the credit was assumed after a per-peer validation
+//!    time λ, measured by pseudosettle probes or guessed.)
 //! 3. **Threshold-aware mirror.** ant's `Accounting` hard-caps debt at
 //!    the FRESH light disconnect limit, silently re-capping grown
 //!    connections to free-tier pacing (found live in the pilot);
@@ -29,8 +30,9 @@
 //!    neighbors instead of straggling (M4's static queues were
 //!    straggler-dominated).
 //! 5. **Selection by earned trust.** Storers are ranked per bucket by
-//!    measured λ class, last-known threshold, then RTT — slow
-//!    validators are deprioritized, never refused.
+//!    measured service rate, cheque-validation time class (λ: how long
+//!    the storer took to accept a cheque), last-known threshold, then
+//!    RTT — slow validators are deprioritized, never refused.
 //!
 //! Chunks no connection covers fall back to the local bee's forwarding
 //! retrieval (invariant 4). Fetched chunks land in the on-disk
@@ -46,16 +48,17 @@ use libp2p::{dns, identify, noise, ping, tcp, yamux};
 use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use libp2p_stream::{Behaviour as StreamBehaviour, Control};
 use primitive_types::U256;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 use crate::bee_api::BeeApiFetcher;
+use crate::cheque::{ChequeTrack, Settled, Verdict, VERDICT_TIMEOUT};
 use crate::direct::{
-    adopt_observed_addr, emit_settlement_cheque, handshake_with_fallback_raw, mount_sinks,
-    read_chequebook_issuable_raw, ChequeEmit,
+    adopt_observed_addr, handshake_with_fallback_raw, mount_sinks, read_chequebook_issuable_raw,
+    ChequeEmit, OverBudget,
 };
 use crate::growth::{refresh_probe, Mirror};
 use crate::identity::Identity;
@@ -68,18 +71,17 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const POST_HANDSHAKE_SETTLE: Duration = Duration::from_secs(2);
 /// Fresh light-peer threshold — the floor before any announcement.
 const DEFAULT_THRESHOLD: u64 = 1_350_000;
-/// λ for peers never measured when inline measurement is off: above
-/// the fast cohort (≤1.5 s measured on 10/11 storers) with margin.
-const DEFAULT_LAMBDA_MS: u64 = 3_000;
-/// λ clamp range; a probe timeout maps to the slow end.
-const LAMBDA_MIN_MS: u64 = 800;
-const LAMBDA_MAX_MS: u64 = 25_000;
 /// Cheque cadence floor (stream setup + signature are not free).
 const CHEQUE_MIN_INTERVAL: Duration = Duration::from_millis(500);
-/// λ-probe parameters (see `growth.rs` for the mechanism).
-const LAMBDA_PROBE_INTERVAL: Duration = Duration::from_millis(1150);
-const LAMBDA_PROBE_UNITS: u64 = 50_000;
-const LAMBDA_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+/// What the end-of-connection zero-debt probe asks for (see `growth.rs`
+/// for the mechanism): small, so that a peer that does see debt settles
+/// little of it from the time-based allowance.
+const ZERO_PROBE_UNITS: u64 = 50_000;
+/// Longest wait for the answer to that probe.
+const ZERO_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a pseudosettle refresh may take. It is one small round trip
+/// (about 0.2 s on mainnet); the fetch loop waits for it.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Exchange-rate fallback for spend projection before the first cheque.
 const DEFAULT_RATE: u64 = 100_000;
 /// Per-chunk price assumed before the first chunk of a bucket is
@@ -114,9 +116,6 @@ pub struct ScheduleOptions {
     /// emit AND projected at the fetch gate so the final sweep always
     /// has room (the M2 lesson).
     pub max_issue_plur: u64,
-    /// Measure λ inline on first contact with an unknown peer (one
-    /// sweep cheque + small probes, ~5–30 s once per peer, persisted).
-    pub measure_lambda: bool,
     /// Storers per bucket (≥1). At 1 a slow storer finishes its bucket
     /// alone (tier-1 measured: one fresh-threshold straggler held a
     /// 20-conn run's wall clock for 25 min); at 2+ the shared bucket
@@ -131,7 +130,8 @@ pub struct ScheduleOptions {
     /// converging to the exact consumed amount. Bee books over-payment
     /// as our surplus and serves against it without engaging the
     /// threshold/validation throttle (measured 2× per connection, and
-    /// it removes per-cheque pacing entirely). The surplus lasts only
+    /// it removes per-cheque pacing entirely). The prepay counts once
+    /// the storer has accepted it. The surplus lasts only
     /// as long as the connection: bee zeroes a peer's balance and
     /// surplus at every connect, so what is unconsumed when a
     /// connection closes is forfeited.
@@ -142,6 +142,15 @@ pub struct ScheduleOptions {
     /// next pass. Kills the slow-validator tail without stranding debt
     /// (unlike an external timeout kill).
     pub stall_exit: bool,
+    /// Set from outside to end the run early and in order (the CLI
+    /// sets it on Ctrl-C). From then on the run behaves as at its spend
+    /// cap: no storer is dialed, no connection prepays or fetches on new
+    /// credit, each uses up the credit it has paid for, pays what it
+    /// consumed and closes. Unlike at the cap, what is not fetched then
+    /// stays unfetched: nothing more goes to the fallback. The store
+    /// and the cheque ledger are written out as at any run's end, so a
+    /// later run on the same store goes on from there.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Default)]
@@ -155,8 +164,22 @@ pub struct ScheduleReport {
     pub direct_bytes: u64,
     pub fallback_bytes: u64,
     pub wall: Duration,
+    /// Cheques issued. Each ends as accepted, refused or unanswered.
     pub cheques_issued: u64,
+    /// PLUR they added to what the chequebook has promised.
     pub cheque_plur: u128,
+    /// Cheques the storer accepted: it holds them and has credited
+    /// them. Only these count as paid.
+    pub cheques_accepted: u64,
+    /// Cheques whose stream the storer reset, or that were lost with
+    /// the stream or the connection.
+    pub cheques_refused: u64,
+    /// Cheques the storer did not answer in time, or before the
+    /// connection was given up.
+    pub cheques_unanswered: u64,
+    /// Time from each accepted cheque's write to the storer's accept
+    /// (ms), unordered.
+    pub cheque_accept_ms: Vec<u64>,
     pub refresh_units: u64,
     pub residual_debt_units: u64,
     /// Units prepaid and unconsumed on connections that then closed:
@@ -171,8 +194,21 @@ pub struct ScheduleReport {
     /// Connections whose end-of-run zero-debt was confirmed by the
     /// PEER (pseudosettle probe ACK == 0).
     pub zero_confirmed_conns: u64,
-    /// λ measured inline this run (new peers learned).
+    /// Storers whose cheque-validation time (λ) was not on file and is
+    /// now, from their accept of a cheque this run.
     pub lambdas_measured: u64,
+    /// The run came within reach of its spend cap: from then on no
+    /// storer was dialed and no connection prepaid or fetched on new
+    /// credit. What was left went to the fallback (or was dropped, if
+    /// the run is direct-only).
+    pub spend_cap_reached: bool,
+    /// The cap the run worked under: [`ScheduleOptions::max_issue_plur`],
+    /// or what the chequebook could still promise when the run began,
+    /// if that was less.
+    pub spend_cap_plur: u64,
+    /// The run was stopped from outside ([`ScheduleOptions::stop`])
+    /// before it had everything.
+    pub interrupted: bool,
     pub errors: Vec<String>,
 }
 
@@ -252,7 +288,6 @@ pub struct ParkedConn {
     alive: Arc<AtomicBool>,
     bye: tokio::sync::oneshot::Sender<()>,
     threshold_rx: watch::Receiver<Option<U256>>,
-    lambda_ms: u64,
     /// Units prepaid and not yet consumed over this connection. Bee
     /// holds them as our surplus until the connection closes.
     surplus_units: u64,
@@ -302,11 +337,68 @@ fn bucket_prefix(addr: &[u8; 32], depth: u8) -> u64 {
 /// Shared per-neighborhood work buckets — the work-stealing pool.
 struct WorkPool {
     buckets: Mutex<HashMap<u64, Vec<[u8; 32]>>>,
+    /// Connections at work on each bucket ([`WorkPool::join`]).
+    members: Mutex<HashMap<u64, usize>>,
+}
+
+/// One connection's place among those at work on a bucket
+/// ([`WorkPool::join`]), held from its dispatch until its fetching is
+/// done.
+struct Membership {
+    pool: Arc<WorkPool>,
+    prefix: u64,
+}
+
+impl Drop for Membership {
+    fn drop(&mut self) {
+        if let Ok(mut members) = self.pool.members.lock() {
+            if let Some(n) = members.get_mut(&self.prefix) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
 }
 
 impl WorkPool {
+    fn new(buckets: HashMap<u64, Vec<[u8; 32]>>) -> Self {
+        Self {
+            buckets: Mutex::new(buckets),
+            members: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn pop(&self, prefix: u64) -> Option<[u8; 32]> {
         self.buckets.lock().ok()?.get_mut(&prefix)?.pop()
+    }
+
+    /// Count one more connection at work on the bucket, for as long as
+    /// the returned value lives.
+    fn join(pool: &Arc<Self>, prefix: u64) -> Membership {
+        if let Ok(mut members) = pool.members.lock() {
+            *members.entry(prefix).or_default() += 1;
+        }
+        Membership {
+            pool: pool.clone(),
+            prefix,
+        }
+    }
+
+    /// How many of the bucket's next chunks one of its connections can
+    /// expect to fetch: all that remain if it works the bucket alone,
+    /// its equal share (rounded up) if other connections work it too.
+    /// They all pop from the same pile, so what one prepays for, another
+    /// may fetch: a prepayment sized for the whole pile by each of them
+    /// would pay for the bucket several times over, and bee keeps what
+    /// is left when a connection closes.
+    fn share_chunks(&self, prefix: u64) -> u64 {
+        let members = self
+            .members
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&prefix).copied())
+            .unwrap_or(0)
+            .max(1);
+        (self.remaining(prefix) as u64).div_ceil(members as u64)
     }
 
     fn remaining(&self, prefix: u64) -> usize {
@@ -314,6 +406,28 @@ impl WorkPool {
             .lock()
             .ok()
             .and_then(|b| b.get(&prefix).map(Vec::len))
+            .unwrap_or(0)
+    }
+
+    /// What `storer` charges for the next `max_chunks` chunks of the
+    /// bucket, in the order [`Self::pop`] hands them out. Bee's price
+    /// is fixed by proximity, (31 − PO + 1) × 10,000 units, so it is
+    /// known before a chunk is asked for.
+    fn price_ahead(&self, prefix: u64, max_chunks: u64, storer: &[u8; 32]) -> u64 {
+        let take = usize::try_from(max_chunks).unwrap_or(usize::MAX);
+        self.buckets
+            .lock()
+            .ok()
+            .and_then(|b| {
+                b.get(&prefix).map(|chunks| {
+                    chunks
+                        .iter()
+                        .rev()
+                        .take(take)
+                        .map(|addr| Accounting::peer_price(storer, addr))
+                        .fold(0u64, u64::saturating_add)
+                })
+            })
             .unwrap_or(0)
     }
 
@@ -350,11 +464,8 @@ pub async fn fetch_scheduled(
     let store = Arc::new(ChunkStore::open(&opts.store_base)?);
     let peerstate = Arc::new(PeerStateStore::open(&opts.peerstate_path));
 
-    // Resume: drop chunks already stored.
-    let needed: Vec<[u8; 32]> = chunk_addrs
-        .into_iter()
-        .filter(|a| !store.contains(a))
-        .collect();
+    let (listed, needed) = still_needed(chunk_addrs, &store);
+    report.chunks_total = listed;
     if needed.is_empty() {
         report.wall = Duration::ZERO;
         return Ok(report);
@@ -368,6 +479,21 @@ pub async fn fetch_scheduled(
     let issued_plur = Arc::new(AtomicU64::new(0));
     let ledger = crate::ledger::FastLedger::open(opts.ledger_path.clone(), &opts.chequebook)?;
     tracing::info!(%issuable, "chequebook cached invariant read once (shared spend cap across connections)");
+    // The run's cap is the cap asked for or what the chequebook can
+    // still promise, whichever is less: its final payments need room
+    // under both. (A cheque beyond the chequebook's room is refused
+    // where it is issued, `direct::emit_settlement_cheque`; without
+    // this, that would hit a final payment.)
+    let chequebook_room = chequebook_room(issuable, ledger.totals().1);
+    let spend_cap = opts.max_issue_plur.min(chequebook_room);
+    report.spend_cap_plur = spend_cap;
+    if spend_cap < opts.max_issue_plur {
+        tracing::warn!(
+            chequebook_room,
+            asked = opts.max_issue_plur,
+            "the chequebook has less room than the spend cap asked for: the run's cap is the chequebook's room"
+        );
+    }
 
     // Select storers per bucket: breadth first (one per non-empty
     // bucket, largest buckets first), then redundancy rounds.
@@ -398,15 +524,17 @@ pub async fn fetch_scheduled(
             let _ = fb_tx.send(*addr);
         }
     }
-    let pool = Arc::new(WorkPool {
-        buckets: Mutex::new(buckets),
-    });
+    let pool = Arc::new(WorkPool::new(buckets));
 
     // Shared result counters.
     let direct_bytes = Arc::new(AtomicU64::new(0));
     let direct_ok = Arc::new(AtomicU64::new(0));
     let cheques = Arc::new(AtomicU64::new(0));
     let cheque_plur = Arc::new(AtomicU64::new(0));
+    let cheques_accepted = Arc::new(AtomicU64::new(0));
+    let cheques_refused = Arc::new(AtomicU64::new(0));
+    let cheques_unanswered = Arc::new(AtomicU64::new(0));
+    let cheque_accept_ms = Arc::new(Mutex::new(Vec::<u64>::new()));
     let refresh_units = Arc::new(AtomicU64::new(0));
     let opened = Arc::new(AtomicU64::new(0));
     let zero_confirmed = Arc::new(AtomicU64::new(0));
@@ -422,6 +550,12 @@ pub async fn fetch_scheduled(
     let fb_bytes2 = fb_bytes.clone();
     let fb_count = Arc::new(AtomicU64::new(0));
     let fb_count2 = fb_count.clone();
+    // Raised from outside to end the run early (`ScheduleOptions::stop`).
+    let stop = opts.stop.clone().unwrap_or_default();
+    let fb_stop = stop.clone();
+    // Chunks that the stop left unfetched.
+    let left_by_stop = Arc::new(AtomicU64::new(0));
+    let fb_left = left_by_stop.clone();
     let fb_handle = tokio::spawn(async move {
         use ant_retrieval::ChunkFetcher;
         let mut rx = fb_rx;
@@ -439,6 +573,11 @@ pub async fn fetch_scheduled(
             }
             let Some(addr) = rx.recv().await else { break };
             if fb_store.contains(&addr) {
+                continue;
+            }
+            // A stopped run leaves what it has not started on.
+            if fb_stop.load(Ordering::Relaxed) {
+                fb_left.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let f = fallback.clone();
@@ -471,6 +610,20 @@ pub async fn fetch_scheduled(
     // wave barriers: fast connections never idle behind slow ones
     // (the pass structure cost runs 8/9 ~200 s of setup + idle).
     let wind_down = Arc::new(AtomicBool::new(false));
+    // Spend cap, run-wide: the flag that the first connection near the
+    // cap raises, and what the connections have issued or still owe.
+    // A cap (or a chequebook) without room for a single chunk: no
+    // storer is dialed at all. Each would be greeted, asked whether
+    // anything is owed, and left again.
+    let no_room = !cap_buys_a_chunk(spend_cap);
+    if no_room {
+        tracing::info!(
+            spend_cap,
+            "the spend cap has no room for one chunk: no storer is dialed"
+        );
+    }
+    let spend_capped = Arc::new(AtomicBool::new(no_room));
+    let committed_plur = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
     let window = opts.connections.max(1);
     let mut dispatch = Dispatch::new(selected);
@@ -487,12 +640,11 @@ pub async fn fetch_scheduled(
         issuable,
         issued_plur: issued_plur.clone(),
         ledger: ledger.clone(),
-        max_issue_plur: opts.max_issue_plur,
+        max_issue_plur: spend_cap,
         pipeline: opts.start_depth.clamp(1, 32),
         store: store.clone(),
         fallback: fb_tx.clone(),
         peerstate: peerstate.clone(),
-        measure_lambda: opts.measure_lambda,
         prepay: opts.prepay,
         warm: None,
         park_into: warm_pool.clone(),
@@ -500,14 +652,21 @@ pub async fn fetch_scheduled(
         surplus_kept: surplus_kept.clone(),
         setup: setup.clone(),
         wind_down: wind_down.clone(),
+        spend_capped: spend_capped.clone(),
+        committed_plur: committed_plur.clone(),
         direct_bytes: direct_bytes.clone(),
         direct_ok: direct_ok.clone(),
         cheques: cheques.clone(),
         cheque_plur: cheque_plur.clone(),
+        cheques_accepted: cheques_accepted.clone(),
+        cheques_refused: cheques_refused.clone(),
+        cheques_unanswered: cheques_unanswered.clone(),
+        cheque_accept_ms: cheque_accept_ms.clone(),
         refresh_units: refresh_units.clone(),
         opened: opened.clone(),
         zero_confirmed: zero_confirmed.clone(),
         lambdas_measured: lambdas_measured.clone(),
+        member: None,
     };
 
     // Progress sampler: one INFO line per 10 s so the log yields a
@@ -546,11 +705,48 @@ pub async fn fetch_scheduled(
         });
     }
 
+    // A stop from outside takes the same path as the spend cap: one
+    // flag, and every connection winds down on what it has paid for.
+    // (The dispatcher reads `stop` itself, so no storer is dialed in
+    // the moment before this task has passed it on.) The task notes
+    // whether it was the stop that raised the flag: only then the
+    // report must not say that the cap was reached.
+    let stop_raised_cap_flag = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        let capped = spend_capped.clone();
+        let raised = stop_raised_cap_flag.clone();
+        let done = sampler_stop.clone();
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    if !capped.swap(true, Ordering::Relaxed) {
+                        raised.store(true, Ordering::Relaxed);
+                    }
+                    tracing::info!(
+                        "stop asked for: no more storers are dialed and no new credit is used; \
+                         what is owed gets paid, the rest is left for a later run"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+
     let mut residual = 0u64;
     loop {
         // Refill: every free slot goes to the currently most critical
-        // bucket's best unused member (continuous replanning).
-        while inflight.len() < window && !wind_down.load(Ordering::Relaxed) {
+        // bucket's best unused member (continuous replanning). Not once
+        // the spend cap is near: a storer dialed then could not be paid.
+        // (Before, only the connection at the cap stopped, and the
+        // dispatcher went on dialing storers the run could not pay.)
+        let mut batch = Vec::new();
+        while inflight.len() + batch.len() < window
+            && !wind_down.load(Ordering::Relaxed)
+            && !spend_capped.load(Ordering::Relaxed)
+            && !stop.load(Ordering::Relaxed)
+        {
             let Some((t, rate)) = dispatch.next(&pool) else {
                 break;
             };
@@ -569,6 +765,18 @@ pub async fn fetch_scheduled(
             };
             let mut args = make_args(t);
             args.warm = warm;
+            // At work on the bucket from now on, while it is still
+            // being dialed: the connections already there must not
+            // prepay for the part of the bucket that this one will
+            // fetch.
+            args.member = Some(WorkPool::join(&pool, prefix));
+            batch.push((prefix, rate, args));
+        }
+        // Started only now: every storer of this pass is at work on its
+        // bucket before the first of them sizes its prepayment. (A
+        // reused connection gets there without a single wait, and took
+        // the whole bucket for its own.)
+        for (prefix, rate, args) in batch {
             inflight.spawn(async move { (prefix, rate, run_connection(args).await) });
         }
         let Some(joined) = inflight.join_next().await else {
@@ -580,9 +788,25 @@ pub async fn fetch_scheduled(
         }
     }
     sampler_stop.store(true, Ordering::Relaxed);
+    // The storers' part is over: what they sent and what they were
+    // promised goes to disk now, not after the fallback's tail. That
+    // tail can wait on the local node for a minute and more, and a
+    // second Ctrl-C ends the process without the closing flush below.
+    if let Err(err) = store.flush() {
+        tracing::warn!("store flush: {err}");
+    }
+    if let Err(err) = ledger.flush() {
+        tracing::warn!("ledger flush: {err}");
+    }
+    let stop_asked = stop.load(Ordering::Relaxed);
     // Chunks stranded in buckets whose every covering connection died.
+    // A stopped run leaves them for a later run.
     let stranded = pool.drain_all();
     for addr in stranded {
+        if stop_asked {
+            left_by_stop.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if opts.direct_only {
             report.chunks_dropped_uncovered += 1;
         } else {
@@ -591,10 +815,18 @@ pub async fn fetch_scheduled(
     }
     drop(fb_tx);
     let fb_fails = fb_handle.await.unwrap_or_default();
-    store.flush()?;
+    // The stop may have come while the fallback was still at work.
+    let stop_asked = stop_asked || stop.load(Ordering::Relaxed);
+    // The ledger first: an error from the store must not keep a cheque
+    // off the ledger's file. And loudly: with its file behind the
+    // cheques that were sent, the next run's cheques are refused.
     if let Err(err) = ledger.flush() {
-        tracing::warn!("ledger flush: {err}");
+        tracing::error!("ledger flush: {err}");
+        report.errors.push(format!(
+            "the cheque ledger could not be written ({err}): its file is behind the cheques that were sent. Repair that before the next run"
+        ));
     }
+    store.flush()?;
 
     report.wall = started.elapsed();
     report.connections_opened =
@@ -605,6 +837,12 @@ pub async fn fetch_scheduled(
     report.chunks_from_fallback = fb_count.load(Ordering::Relaxed);
     report.cheques_issued = cheques.load(Ordering::Relaxed);
     report.cheque_plur = u128::from(cheque_plur.load(Ordering::Relaxed));
+    report.cheques_accepted = cheques_accepted.load(Ordering::Relaxed);
+    report.cheques_refused = cheques_refused.load(Ordering::Relaxed);
+    report.cheques_unanswered = cheques_unanswered.load(Ordering::Relaxed);
+    if let Ok(all) = cheque_accept_ms.lock() {
+        report.cheque_accept_ms.clone_from(&all);
+    }
     report.refresh_units = refresh_units.load(Ordering::Relaxed);
     report.residual_debt_units = residual;
     report.zero_confirmed_conns = zero_confirmed.load(Ordering::Relaxed);
@@ -612,11 +850,22 @@ pub async fn fetch_scheduled(
     report.surplus_kept_units = surplus_kept.load(Ordering::Relaxed);
     report.setup_failures = setup.snapshot();
     report.lambdas_measured = lambdas_measured.load(Ordering::Relaxed);
+    // A stop raises the cap's flag too: the cap was reached only if
+    // the flag is up for a reason of its own.
+    report.spend_cap_reached =
+        spend_capped.load(Ordering::Relaxed) && !stop_raised_cap_flag.load(Ordering::Relaxed);
     report.chunks_failed = (needed.len() as u64)
         .saturating_sub(report.chunks_from_direct + report.chunks_from_fallback)
         .saturating_sub(report.chunks_dropped_uncovered);
+    // A stop that came when nothing was left to do cut nothing short,
+    // and a chunk that failed for a reason of its own is not the stop's.
+    report.interrupted = left_by_stop.load(Ordering::Relaxed) > 0;
     report.errors.extend(fb_fails);
-    if report.connections_opened == 0 && !selected_was_empty {
+    if report.connections_opened == 0
+        && !selected_was_empty
+        && !stop_asked
+        && !report.spend_cap_reached
+    {
         return Err(anyhow!("no storer connection established"));
     }
     Ok(report)
@@ -860,7 +1109,6 @@ struct ConnArgs {
     store: Arc<ChunkStore>,
     fallback: mpsc::UnboundedSender<[u8; 32]>,
     peerstate: Arc<PeerStateStore>,
-    measure_lambda: bool,
     prepay: bool,
     /// Reused live connection (skips all setup) — daemon-warm mode.
     warm: Option<ParkedConn>,
@@ -871,72 +1119,128 @@ struct ConnArgs {
     setup: Arc<SetupCounters>,
     /// Set by the stall detector: stop admitting, sweep, exit.
     wind_down: Arc<AtomicBool>,
+    /// Raised by the first connection that finds the run near its spend
+    /// cap. From then on no storer is dialed, and every connection
+    /// spends no new money: no prepayment, and fetches only against
+    /// credit it already holds ([`Pacer::budget_stop`]).
+    spend_capped: Arc<AtomicBool>,
+    /// PLUR that this run's connections have issued in cheques or still
+    /// have to pay for what they consumed or have in flight: the money
+    /// the run is committed to. New spending is measured against all
+    /// of it, so that every final payment fits under the cap. Each
+    /// connection keeps its own part current ([`Pacer::publish`]), as
+    /// one figure, so that a debt turning into a cheque moves nothing.
+    committed_plur: Arc<AtomicU64>,
     direct_bytes: Arc<AtomicU64>,
     direct_ok: Arc<AtomicU64>,
     cheques: Arc<AtomicU64>,
     cheque_plur: Arc<AtomicU64>,
+    cheques_accepted: Arc<AtomicU64>,
+    cheques_refused: Arc<AtomicU64>,
+    cheques_unanswered: Arc<AtomicU64>,
+    cheque_accept_ms: Arc<Mutex<Vec<u64>>>,
     refresh_units: Arc<AtomicU64>,
     opened: Arc<AtomicU64>,
     zero_confirmed: Arc<AtomicU64>,
     lambdas_measured: Arc<AtomicU64>,
+    /// This connection's place among those at work on its bucket, from
+    /// its dispatch until its fetching is done (or its setup fails).
+    member: Option<Membership>,
 }
 
 /// Everything the settlement/pacing side of one connection shares.
 struct Pacer {
     mirror: Arc<Mirror>,
     threshold_rx: watch::Receiver<Option<U256>>,
-    /// Validation-latency estimate for the exposure window.
-    lambda_ms: u64,
-    /// (emit time, units) of cheques possibly still validating.
-    unvalidated: VecDeque<(Instant, u64)>,
+    /// This connection's cheques: the one that is out, what a retry is
+    /// built on, and the verdicts so far.
+    cheques: ChequeTrack,
+    /// The storer left a cheque without any answer for the full wait.
+    cheque_unanswered: bool,
     /// Announced exchange rate once known (spend projection).
     rate: u64,
-    /// Units settled on this connection (cheques + refreshes).
+    /// Units settled on this connection (accepted cheques + refreshes).
     settled_units: u64,
-    /// Units prepaid (bee-side surplus). Mirror debt counts consumption;
-    /// bee's view of our debt is mirror debt MINUS this.
+    /// Units of the cheques the storer has ACCEPTED on this connection,
+    /// plus what a reused connection brought along: our credit at the
+    /// storer. Mirror debt counts consumption; bee's view of our debt
+    /// is mirror debt MINUS this. A cheque that is out, or was refused,
+    /// is not in here.
     prepaid: u64,
+    /// Units the time-based allowance settled; they came off the mirror
+    /// debt.
+    refreshed: u64,
     /// Rolling estimate of this bucket's per-chunk price.
     avg_price: u64,
     last_refresh: Option<Instant>,
+    /// When a pseudosettle round trip last went out. Bee refuses a
+    /// second one within the same second.
+    last_refresh_sent: Option<Instant>,
     last_cheque: Option<Instant>,
-}
-
-/// What a connection that never closed carries from its last fetch
-/// into the next one.
-#[derive(Clone, Copy)]
-struct Warm {
-    lambda_ms: u64,
-    surplus_units: u64,
+    /// The run is near its spend cap (or the chequebook's balance): this
+    /// connection spends no new money. It sends no prepayment, fetches
+    /// only against credit the storer has already accepted, and pays
+    /// what it has consumed.
+    budget_stop: bool,
+    /// This connection's part of [`ConnArgs::committed_plur`].
+    published: u64,
+    /// The storer left a refresh without any answer: the time-based
+    /// allowance is not asked for on this connection again.
+    refresh_dead: bool,
 }
 
 impl Pacer {
     /// Pacing state for one fetch over a connection.
     ///
     /// Bee zeroes a peer's balance and surplus at every connect, so a
-    /// new connection (`warm` = `None`) holds no credit, whatever an
-    /// earlier connection to the same peer left unconsumed. Only a
-    /// connection that never closed still holds its own.
+    /// new connection (`warm_surplus` = `None`) holds no credit,
+    /// whatever an earlier connection to the same peer left unconsumed.
+    /// Only a connection that never closed still holds its own.
     fn start(
         threshold_rx: watch::Receiver<Option<U256>>,
-        known_lambda_ms: Option<u64>,
-        warm: Option<Warm>,
+        peer: PeerId,
+        warm_surplus: Option<u64>,
     ) -> Self {
         Self {
             mirror: Arc::new(Mirror::default()),
             threshold_rx,
-            lambda_ms: warm
-                .map(|w| w.lambda_ms)
-                .or(known_lambda_ms)
-                .unwrap_or(DEFAULT_LAMBDA_MS),
-            unvalidated: VecDeque::new(),
+            cheques: ChequeTrack::new(peer),
+            cheque_unanswered: false,
             rate: DEFAULT_RATE,
             settled_units: 0,
-            prepaid: warm.map_or(0, |w| w.surplus_units),
+            prepaid: warm_surplus.unwrap_or(0),
+            refreshed: 0,
             avg_price: DEFAULT_CHUNK_PRICE,
             last_refresh: None,
+            last_refresh_sent: None,
             last_cheque: None,
+            budget_stop: false,
+            published: 0,
+            refresh_dead: false,
         }
+    }
+
+    /// PLUR this connection has issued in cheques so far, accepted or
+    /// not.
+    fn issued_plur(&self) -> u64 {
+        u64::try_from(self.cheques.tally.issued_plur).unwrap_or(u64::MAX)
+    }
+
+    /// Tell the run what this connection is committed to: what it has
+    /// issued, and `owed_units` still to pay at its storer's rate.
+    /// `shared` holds the sum over the run's connections. Paying a debt
+    /// moves it from the one part to the other and leaves the sum as it
+    /// is. A connection that ends leaves what it issued in the sum.
+    fn publish(&mut self, shared: &AtomicU64, owed_units: u64) {
+        let plur = self
+            .issued_plur()
+            .saturating_add(owed_units.saturating_mul(self.rate));
+        if plur >= self.published {
+            shared.fetch_add(plur - self.published, Ordering::SeqCst);
+        } else {
+            shared.fetch_sub(self.published - plur, Ordering::SeqCst);
+        }
+        self.published = plur;
     }
 
     fn threshold(&self) -> u64 {
@@ -948,48 +1252,172 @@ impl Pacer {
             })
     }
 
-    fn window(&self) -> Duration {
-        Duration::from_millis(self.lambda_ms.clamp(LAMBDA_MIN_MS, LAMBDA_MAX_MS) * 3 / 2)
+    /// Consumption that no accepted cheque covers.
+    fn unpaid(&self) -> u64 {
+        self.mirror.snapshot().0.saturating_sub(self.prepaid)
     }
 
-    fn unvalidated_sum(&mut self) -> u64 {
-        let w = self.window();
-        while let Some(&(at, _)) = self.unvalidated.front() {
-            if at.elapsed() > w {
-                self.unvalidated.pop_front();
-            } else {
-                break;
-            }
+    /// Units that this connection will still have to pay with money not
+    /// yet issued: what it consumed and has in flight, less the credit
+    /// its storer accepted, less the cheque that is out, less a cheque
+    /// that was not accepted and awaits its retry. The amount of both
+    /// is in the run's issued total already: counted here too, a
+    /// refusal would take the same room under the spend cap twice.
+    fn owed(&self) -> u64 {
+        let (consumed, in_flight) = self.mirror.snapshot();
+        consumed.saturating_add(in_flight).saturating_sub(
+            self.prepaid
+                .saturating_add(self.cheques.inflight_units())
+                .saturating_add(self.cheques.retry_units()),
+        )
+    }
+
+    /// A verdict came in: an accepted cheque becomes credit, and only
+    /// an accepted one.
+    fn credit(&mut self, settled: &Settled) {
+        self.prepaid = self.prepaid.saturating_add(settled.credit_units);
+        self.settled_units = self.settled_units.saturating_add(settled.credit_units);
+        if settled.verdict == Verdict::Unanswered {
+            self.cheque_unanswered = true;
         }
-        self.unvalidated.iter().map(|&(_, u)| u).sum()
+    }
+
+    /// Take the verdict on the cheque that is out, if it is in.
+    fn take_verdict(&mut self) {
+        if let Some(settled) = self.cheques.poll() {
+            self.credit(&settled);
+        }
+    }
+
+    /// Wait up to `limit` for the verdict on the cheque that is out.
+    async fn wait_verdict(&mut self, limit: Duration) {
+        if let Some(settled) = self.cheques.wait(limit).await {
+            self.credit(&settled);
+        }
     }
 
     /// Exposure gate for one more reservation of `price` units:
-    /// mirror debt + reserved + unvalidated + price ≤ prepaid + 1.05 × T.
-    /// A just-emitted prepay sits in the unvalidated window, cancelling
-    /// its own credit until the peer has had time to validate it.
+    /// mirror debt + reserved + price ≤ accepted credit + 1.05 × T.
+    /// A cheque that is out adds nothing here until the storer has
+    /// accepted it: until then the storer counts the old debt too.
+    ///
+    /// Near the spend cap ([`Self::budget_stop`]) the threshold is not
+    /// used: a fetch on the storer's credit is a debt to pay later, and
+    /// there is no money left to promise. Credit already accepted is
+    /// still used up, so that it is not forfeited.
     fn admit(&mut self, price: u64) -> bool {
-        let t = self.threshold();
-        let unval = self.unvalidated_sum();
-        let limit = (self.prepaid + t.saturating_mul(105) / 100).saturating_sub(unval);
+        let on_credit = if self.budget_stop {
+            0
+        } else {
+            self.threshold().saturating_mul(105) / 100
+        };
+        let limit = self.prepaid.saturating_add(on_credit);
         self.mirror.try_reserve(price, limit)
     }
 }
 
-/// Units to prepay before a connection starts on its bucket: the work
-/// in sight, at most one slice, less what the connection already holds.
-/// Sized to the work because a prepayment left unconsumed is forfeited
-/// when the connection closes. A connection that already holds credit
-/// tops up only for a real shortfall.
-fn opening_prepay_units(bucket_remaining: usize, held: u64, price: u64) -> u64 {
-    let chunks = u64::try_from(bucket_remaining)
-        .unwrap_or(u64::MAX)
-        .min(PREPAY_SLICE_CHUNKS);
-    let target = chunks.saturating_mul(price);
+/// Chunks ahead that a prepayment covers: one slice at most
+/// ([`PREPAY_SLICE_CHUNKS`]), and of a bucket that other connections
+/// work too, only this connection's share ([`WorkPool::share_chunks`]).
+fn prepay_horizon(pool: &WorkPool, prefix: u64) -> u64 {
+    PREPAY_SLICE_CHUNKS.min(pool.share_chunks(prefix))
+}
+
+/// PLUR the chequebook can still promise: what it can pay in all
+/// (`issuable`: its balance plus what was cashed) less what its cheques
+/// come to (`promised`).
+fn chequebook_room(issuable: U256, promised: U256) -> u64 {
+    u64::try_from(issuable.saturating_sub(promised)).unwrap_or(u64::MAX)
+}
+
+/// Share of the spend cap that prepayments and fetches on credit may
+/// use up. The rest is kept for what the estimate misses: a storer's
+/// one-time deduction, and consumption between two looks at the books.
+const SPEND_CAP_REACH_PERCENT: u128 = 92;
+
+/// Units of new money the run still has room for under its spend cap:
+/// the cap's usable share, less what the run is committed to (issued,
+/// or still to pay: [`ConnArgs::committed_plur`]).
+fn room_under_cap(rate: u64, committed_plur: u64, cap_plur: u64) -> u64 {
+    let ceiling = u128::from(cap_plur) * SPEND_CAP_REACH_PERCENT / 100;
+    let room = ceiling.saturating_sub(u128::from(committed_plur)) / u128::from(rate.max(1));
+    u64::try_from(room).unwrap_or(u64::MAX)
+}
+
+/// How many different addresses the list names, and what a run has to
+/// fetch of them: not what the store already holds (resume), and each
+/// address once. A file can hold the same chunk many times; a list
+/// that names it twice had it fetched and paid for twice, or left it
+/// counted as missing for good.
+fn still_needed(chunk_addrs: Vec<[u8; 32]>, store: &ChunkStore) -> (usize, Vec<[u8; 32]>) {
+    let mut seen = std::collections::HashSet::new();
+    let needed = chunk_addrs
+        .into_iter()
+        .filter(|a| seen.insert(*a) && !store.contains(a))
+        .collect();
+    (seen.len(), needed)
+}
+
+/// The cap's usable share pays for at least one chunk at the usual
+/// price and rate. A run under a cap that does not has no use for a
+/// storer: it dials none ([`ScheduleReport::spend_cap_plur`] is the
+/// cap it worked under).
+#[must_use]
+pub fn cap_buys_a_chunk(cap_plur: u64) -> bool {
+    room_under_cap(DEFAULT_RATE, 0, cap_plur) >= DEFAULT_CHUNK_PRICE
+}
+
+/// What the run is committed to fits in the spend cap's usable share.
+fn fits_under_cap(committed_plur: u64, cap_plur: u64) -> bool {
+    u128::from(committed_plur) <= u128::from(cap_plur) * SPEND_CAP_REACH_PERCENT / 100
+}
+
+/// What to prepay of `wanted` units when the spend cap has room for
+/// `room`: all of it, or what fits if that is still worth a cheque
+/// ([`PREPAY_TOPUP_MIN_CHUNKS`] chunks at `price`), or nothing.
+fn prepay_within(wanted: u64, room: u64, price: u64) -> u64 {
+    if room >= wanted {
+        wanted
+    } else if room >= price.saturating_mul(PREPAY_TOPUP_MIN_CHUNKS) {
+        room
+    } else {
+        0
+    }
+}
+
+/// Units to prepay before a connection starts on its bucket: `target`,
+/// the storer's price for the work in sight (at most one slice of it,
+/// [`WorkPool::price_ahead`]), less what the connection already holds.
+/// Sized to the work, and priced chunk by chunk, because a prepayment
+/// left unconsumed is forfeited when the connection closes. (Until
+/// 2026-12 every chunk was assumed to cost [`DEFAULT_CHUNK_PRICE`]; at
+/// depth 10 that overpaid by 8–9%.) A connection that already holds
+/// credit tops up only when it is short by more than
+/// [`PREPAY_TOPUP_MIN_CHUNKS`] chunks at `price`.
+fn opening_prepay_units(target: u64, held: u64, price: u64) -> u64 {
     if held == 0 {
         target
     } else if target > held.saturating_add(price.saturating_mul(PREPAY_TOPUP_MIN_CHUNKS)) {
         target - held
+    } else {
+        0
+    }
+}
+
+/// Units to top a prepay of `prepaid` up by, towards `desired`, in the
+/// middle of a bucket.
+///
+/// No dust cheques: a shortfall of up to [`PREPAY_TOPUP_MIN_CHUNKS`]
+/// chunks is left to the final sweep, which the payment threshold lets
+/// the connection reach. But a chunk that the exposure gate holds back
+/// (`held_back`) can't wait for the sweep: it needs the credit now,
+/// whatever the amount. (Before 2026-12 the time-based allowance
+/// bridged that case. A connection with a cheque that was not accepted
+/// no longer draws on it, and would stall here.)
+fn top_up_units(desired: u64, prepaid: u64, price: u64, held_back: bool) -> u64 {
+    let shortfall = desired.saturating_sub(prepaid);
+    if held_back || shortfall > price.saturating_mul(PREPAY_TOPUP_MIN_CHUNKS) {
+        shortfall
     } else {
         0
     }
@@ -1011,13 +1439,14 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
                 alive: w.alive,
                 bye_tx: w.bye,
                 threshold_rx: w.threshold_rx,
-                warm: Some(Warm {
-                    lambda_ms: w.lambda_ms,
-                    surplus_units: w.surplus_units,
-                }),
+                warm_surplus: Some(w.surplus_units),
             },
         )
         .await;
+    }
+    // Near the spend cap a storer dialed now could not be paid.
+    if a.spend_capped.load(Ordering::Relaxed) {
+        return 0;
     }
     let Some(peer_id) = crate::direct::extract_peer_id(&a.storer.underlay) else {
         a.setup.dial.fetch_add(1, Ordering::Relaxed);
@@ -1060,6 +1489,20 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
                         Some(SwarmEvent::ConnectionClosed { peer_id: p, .. }) if p == peer_id => {
                             alive.store(false, Ordering::Relaxed);
                         }
+                        // The dial failed outright (refused, unreachable,
+                        // another peer at the address). Ending this task
+                        // tells the waiting side at once; before, the
+                        // storer's slot stayed taken for the whole dial
+                        // timeout.
+                        Some(SwarmEvent::OutgoingConnectionError { peer_id: Some(p), error, .. })
+                            if p == peer_id && est_tx.is_some() =>
+                        {
+                            // libp2p words this over several lines.
+                            let why = error.to_string().replace('\n', " ");
+                            tracing::debug!(%peer_id, "dial failed: {why}");
+                            alive.store(false, Ordering::Relaxed);
+                            break;
+                        }
                         // Spares bee's 10 s peerstore wait in its handshake
                         // handler (see `direct::adopt_observed_addr`). The
                         // handshake doesn't wait for this: bee is released
@@ -1084,11 +1527,16 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
         });
     }
 
-    // No connection within the timeout (a refused dial also ends here:
-    // the swarm task reports only success), or that task is gone.
+    // No connection within the timeout, or the dial failed (the swarm
+    // task then ends without a word), or that task is gone.
     if !matches!(tokio::time::timeout(DIAL_TIMEOUT, est_rx).await, Ok(Ok(()))) {
         let _ = bye_tx.send(());
         a.setup.dial.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            %peer_id,
+            waited_ms = u64::try_from(dial_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "no connection"
+        );
         return 0;
     }
     let dial_ms = dial_started.elapsed().as_millis();
@@ -1155,7 +1603,7 @@ async fn run_connection(mut a: ConnArgs) -> u64 {
             alive,
             bye_tx,
             threshold_rx,
-            warm: None,
+            warm_surplus: None,
         },
     )
     .await
@@ -1170,13 +1618,15 @@ struct Established {
     alive: Arc<AtomicBool>,
     bye_tx: tokio::sync::oneshot::Sender<()>,
     threshold_rx: watch::Receiver<Option<U256>>,
-    /// `None` on a connection that was just dialed.
-    warm: Option<Warm>,
+    /// Unconsumed prepay a reused connection still holds; `None` on a
+    /// connection that was just dialed.
+    warm_surplus: Option<u64>,
 }
 
 /// Fetch + settle over an established connection, then park or close.
 #[allow(clippy::too_many_lines)]
-async fn run_established(a: ConnArgs, e: Established) -> u64 {
+async fn run_established(mut a: ConnArgs, e: Established) -> u64 {
+    let member = a.member.take();
     let Established {
         control,
         peer_id,
@@ -1185,12 +1635,12 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
         alive,
         bye_tx,
         threshold_rx,
-        warm,
+        warm_surplus,
     } = e;
     let known = a.peerstate.get(&remote_overlay);
     // The pacer keeps the connection's own threshold feed; a reused
-    // connection also reuses its measured λ and its unconsumed prepay.
-    let mut pacer = Pacer::start(threshold_rx, known.and_then(|k| k.lambda_ms), warm);
+    // connection also keeps its unconsumed prepay.
+    let mut pacer = Pacer::start(threshold_rx, peer_id, warm_surplus);
     let mut ctx = ConnCtx {
         control,
         peer_id,
@@ -1200,44 +1650,40 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
         alive: alive.clone(),
     };
 
-    // First contact with an unknown peer: measure λ once, persist it.
-    let mut measured_lambda: Option<u64> = None;
-    if known.and_then(|k| k.lambda_ms).is_none() && a.measure_lambda && !a.prepay {
-        if let Some(l) = measure_lambda(&mut ctx, &mut pacer).await {
-            pacer.lambda_ms = l;
-            measured_lambda = Some(l);
-            a.lambdas_measured.fetch_add(1, Ordering::Relaxed);
-            tracing::info!(peer=%peer_id, lambda_ms=l, "validation latency measured");
-        }
-    }
-
-    // Prepay mode: emit the initial slice NOW so its validation window
-    // overlaps the remaining connection setup instead of freezing the
-    // first seconds of flow (measured: ~10 s dead start per connection
-    // when the prepay waited for the drive loop's first settle tick).
+    // Prepay mode: send the opening slice NOW. The storer checks it
+    // while the first chunks, admitted within the payment threshold,
+    // are already on their way; the drive loop takes its verdict.
     if ctx.a.prepay {
-        let units = opening_prepay_units(
-            ctx.a.pool.remaining(ctx.a.storer.prefix),
-            pacer.prepaid,
-            pacer.avg_price,
+        let prefix = ctx.a.storer.prefix;
+        let horizon = prepay_horizon(&ctx.a.pool, prefix);
+        let in_sight = ctx.a.pool.price_ahead(prefix, horizon, &ctx.overlay);
+        let wanted = opening_prepay_units(in_sight, pacer.prepaid, pacer.avg_price);
+        tracing::debug!(
+            peer=%ctx.peer_id,
+            wanted,
+            chunks = horizon,
+            bucket_left = ctx.a.pool.remaining(prefix),
+            whole_slice = ctx.a.pool.price_ahead(prefix, PREPAY_SLICE_CHUNKS, &ctx.overlay),
+            "opening prepay"
         );
-        if units > 0 {
-            if let Err(err) = emit_prepay(&mut ctx, &mut pacer, units).await {
-                tracing::debug!(peer=%peer_id, "initial prepay failed (drive loop will retry): {err}");
-            }
-        }
+        send_prepay(&mut ctx, &mut pacer, wanted).await;
     }
 
     // Main fetch + settle loop.
-    let conn_ok_before = a.direct_ok.load(Ordering::Relaxed);
     let flow_started = Instant::now();
     let residual = drive(&mut ctx, &mut pacer).await;
     let flow_secs = flow_started.elapsed().as_secs_f64();
-    // direct_ok is global; per-conn counting via the local task counter
-    // would race with siblings, so sample from the mirror instead:
-    // consumed units / avg price ≈ chunks served by THIS connection.
-    let (consumed_units, _) = pacer.mirror.snapshot();
-    let _ = conn_ok_before;
+    drop(member);
+    // Nothing more will be paid here: only what this connection issued
+    // stays in the run's total.
+    pacer.publish(&ctx.a.committed_plur, 0);
+    // A cheque still out here went down with its connection.
+    pacer.cheques.abandon();
+    // direct_ok is global, and a per-connection count would race with
+    // siblings, so estimate from the mirror instead: consumed units /
+    // avg price ≈ chunks served by THIS connection.
+    let (debt_end, _) = pacer.mirror.snapshot();
+    let consumed_units = debt_end.saturating_add(pacer.refreshed);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -1253,37 +1699,75 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
         None
     };
 
-    // Bee-side zero confirmation (only meaningful on a live conn).
+    // Bee-side zero confirmation (only meaningful on a live conn). No
+    // wait before it: every cheque this connection counts as paid has
+    // the storer's accept, and bee credits a cheque before it gives
+    // that.
     let mut confirmed = false;
     if residual == 0 && alive.load(Ordering::Relaxed) {
-        let wait = pacer.lambda_ms.clamp(2_500, LAMBDA_MAX_MS) + 1_500;
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        if let Ok(0) = refresh_probe(&mut ctx.control, peer_id, LAMBDA_PROBE_UNITS).await {
-            confirmed = true;
+        confirmed = confirm_zero_debt(&mut ctx, &mut pacer).await;
+        if confirmed {
             a.zero_confirmed.fetch_add(1, Ordering::Relaxed);
         }
     }
     // Prepaid and not consumed. It stays ours only while this
     // connection stays open, and we count on it in the next fetch only
-    // if the peer has just confirmed that it sees no debt: a prepay it
-    // refused would otherwise come back as credit we do not have.
-    let (debt_end, _) = pacer.mirror.snapshot();
+    // if the peer has just confirmed that it sees no debt.
     let leftover = pacer.prepaid.saturating_sub(debt_end);
     let carried = if confirmed { leftover } else { 0 };
+    tracing::debug!(
+        peer=%ctx.peer_id,
+        consumed = debt_end,
+        credit = pacer.prepaid,
+        leftover,
+        cheques = pacer.cheques.tally.issued,
+        residual,
+        confirmed,
+        "connection done"
+    );
+
+    // What became of this connection's cheques.
+    let tally = &pacer.cheques.tally;
+    a.cheques.fetch_add(tally.issued, Ordering::Relaxed);
+    a.cheque_plur.fetch_add(
+        u64::try_from(tally.issued_plur).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    a.cheques_accepted
+        .fetch_add(tally.accepted, Ordering::Relaxed);
+    a.cheques_refused
+        .fetch_add(tally.refused, Ordering::Relaxed);
+    a.cheques_unanswered
+        .fetch_add(tally.unanswered, Ordering::Relaxed);
+    if let Ok(mut all) = a.cheque_accept_ms.lock() {
+        all.extend_from_slice(&tally.accept_ms);
+    }
+    // The storer's cheque-validation time, as it showed on this
+    // connection: its slowest accept, or the full wait if it left a
+    // cheque unanswered.
+    let validation_ms = if pacer.cheque_unanswered {
+        Some(u64::try_from(VERDICT_TIMEOUT.as_millis()).unwrap_or(u64::MAX))
+    } else {
+        tally.accept_ms.iter().max().copied()
+    };
+    if validation_ms.is_some() && known.and_then(|k| k.lambda_ms).is_none() {
+        a.lambdas_measured.fetch_add(1, Ordering::Relaxed);
+    }
     a.peerstate.record(
         &remote_overlay,
         &crate::peerstate::PeerObservation {
             threshold: pacer.threshold(),
-            lambda_ms: measured_lambda,
+            lambda_ms: validation_ms,
             settled_units_delta: pacer.settled_units,
             service_cps_x10: rate_cps_x10,
             clean_close: residual == 0 && confirmed,
         },
     );
     // Daemon-warm: park a healthy, settled connection for the next
-    // fetch instead of hanging up.
+    // fetch instead of hanging up. Not one that has a cheque without an
+    // accept: the next fetch would start from books that may be wrong.
     if let Some(pool) = &a.park_into {
-        if residual == 0 && alive.load(Ordering::Relaxed) {
+        if residual == 0 && alive.load(Ordering::Relaxed) && pacer.cheques.clean() {
             if let Ok(mut g) = pool.lock() {
                 g.insert(
                     remote_overlay,
@@ -1295,7 +1779,6 @@ async fn run_established(a: ConnArgs, e: Established) -> u64 {
                         alive: alive.clone(),
                         bye: bye_tx,
                         threshold_rx: pacer.threshold_rx.clone(),
-                        lambda_ms: pacer.lambda_ms,
                         surplus_units: carried,
                     },
                 );
@@ -1322,191 +1805,265 @@ struct ConnCtx<'a> {
     alive: Arc<AtomicBool>,
 }
 
-/// Emit one PREPAY/top-up cheque for `units`: bee books it as surplus
-/// (ours for as long as this connection stays open).
-/// No mirror credit — consumption shows as mirror debt against
-/// `pacer.prepaid`.
-async fn emit_prepay(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer, units: u64) -> Result<()> {
-    let outcome = emit_settlement_cheque(ChequeEmit {
-        control: &mut ctx.control,
-        peer_id: ctx.peer_id,
-        secret: &ctx.a.id_secret,
-        chequebook: ctx.a.chequebook,
-        beneficiary: ctx.beneficiary,
-        chain_id: ctx.a.chain_id,
-        debt_units: units,
-        ledger: &ctx.a.ledger,
-        issuable: ctx.a.issuable,
-        issued_plur: &ctx.a.issued_plur,
-        max_issue_plur: ctx.a.max_issue_plur,
-    })
-    .await?;
-    pacer.prepaid += units;
-    pacer.settled_units += units;
-    pacer.unvalidated.push_back((Instant::now(), units));
+/// Send one cheque for `units` under the global spend cap: a prepay or
+/// top-up (bee books what it does not owe yet as our surplus, ours for
+/// as long as this connection stays open) or the payment of debt, which
+/// are the same thing on the wire and in the books.
+///
+/// Nothing is credited here. The units become credit when the storer
+/// accepts the cheque ([`Pacer::take_verdict`]); until then consumption
+/// shows as mirror debt against `pacer.prepaid`, as bee still sees it.
+/// A cheque that can't be sent counts as an attempt
+/// ([`crate::cheque`]).
+async fn send_cheque(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer, units: u64) {
+    let sent = pacer
+        .cheques
+        .send(ChequeEmit {
+            control: &mut ctx.control,
+            peer_id: ctx.peer_id,
+            secret: &ctx.a.id_secret,
+            chequebook: ctx.a.chequebook,
+            beneficiary: ctx.beneficiary,
+            chain_id: ctx.a.chain_id,
+            debt_units: units,
+            ledger: &ctx.a.ledger,
+            issuable: ctx.a.issuable,
+            issued_plur: &ctx.a.issued_plur,
+            max_issue_plur: ctx.a.max_issue_plur,
+        })
+        .await;
+    // After a failure too: the next attempt waits its turn.
     pacer.last_cheque = Some(Instant::now());
-    pacer.rate = u64::try_from(outcome.rate).unwrap_or(DEFAULT_RATE);
-    ctx.a.cheques.fetch_add(1, Ordering::Relaxed);
-    ctx.a.cheque_plur.fetch_add(
-        u64::try_from(outcome.plur).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
-    Ok(())
+    match sent {
+        Ok(outcome) => pacer.rate = u64::try_from(outcome.rate).unwrap_or(DEFAULT_RATE),
+        Err(err) => {
+            // Our own limit, not the storer's answer: a smaller cheque
+            // (the payment of what was consumed) may still fit.
+            if err.downcast_ref::<OverBudget>().is_some() {
+                stop_spending(ctx, pacer, "a cheque did not fit under the cap");
+            }
+            tracing::debug!(peer=%ctx.peer_id, units, "cheque not sent: {err:#}");
+        }
+    }
 }
 
-/// Emit one cheque for `units` under the global spend cap; instant
-/// mirror credit (bee's `NotifyPaymentSent` semantics) + unvalidated
-/// tracking.
-async fn emit(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer, units: u64) -> Result<()> {
-    let outcome = emit_settlement_cheque(ChequeEmit {
-        control: &mut ctx.control,
-        peer_id: ctx.peer_id,
-        secret: &ctx.a.id_secret,
-        chequebook: ctx.a.chequebook,
-        beneficiary: ctx.beneficiary,
-        chain_id: ctx.a.chain_id,
-        debt_units: units,
-        ledger: &ctx.a.ledger,
-        issuable: ctx.a.issuable,
-        issued_plur: &ctx.a.issued_plur,
-        max_issue_plur: ctx.a.max_issue_plur,
-    })
-    .await?;
-    pacer.mirror.credit(units);
-    pacer.settled_units += units;
-    pacer.unvalidated.push_back((Instant::now(), units));
-    pacer.last_cheque = Some(Instant::now());
-    pacer.rate = u64::try_from(outcome.rate).unwrap_or(DEFAULT_RATE);
-    ctx.a.cheques.fetch_add(1, Ordering::Relaxed);
-    ctx.a.cheque_plur.fetch_add(
-        u64::try_from(outcome.plur).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
-    Ok(())
+/// The run is near its spend cap: this connection spends no new money
+/// from here on, and neither does any other ([`ConnArgs::spend_capped`]).
+fn stop_spending(ctx: &ConnCtx<'_>, pacer: &mut Pacer, why: &str) {
+    pacer.budget_stop = true;
+    if !ctx.a.spend_capped.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            peer=%ctx.peer_id,
+            why,
+            "spend cap near: no more storers are dialed and no new credit is used; \
+             what is owed gets paid, the rest goes to the fallback"
+        );
+    }
 }
 
+/// Prepay or top up by `wanted` units, as far as the spend cap has room
+/// for it once every open connection's final payment is set aside
+/// ([`room_under_cap`], [`prepay_within`]). Less room than that means
+/// the run is near its cap.
+///
+/// The amount is set aside in the run's unpaid total before the cheque
+/// is issued, so that two connections can not take the same room.
+async fn send_prepay(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer, wanted: u64) {
+    if wanted == 0 || pacer.budget_stop {
+        return;
+    }
+    if ctx.a.spend_capped.load(Ordering::Relaxed) {
+        pacer.budget_stop = true;
+        return;
+    }
+    // A cheque that was not accepted is issued already: its retry
+    // credits `again` units without new money. Only what goes beyond
+    // them needs room under the cap.
+    let again = pacer.cheques.retry_units().min(wanted);
+    let wanted_new = wanted - again;
+    // Room beyond what this connection has set aside for its debt: the
+    // prepayment pays that too.
+    let owed = pacer.owed();
+    let without_my_debt = ctx
+        .a
+        .committed_plur
+        .load(Ordering::SeqCst)
+        .saturating_sub(pacer.published)
+        .saturating_add(pacer.issued_plur());
+    let room = room_under_cap(pacer.rate, without_my_debt, ctx.a.max_issue_plur);
+    let new_units = prepay_within(wanted_new, room, pacer.avg_price);
+    if new_units < wanted_new {
+        stop_spending(ctx, pacer, "no room for a prepayment");
+    }
+    let units = again + new_units;
+    if units == 0 {
+        return;
+    }
+    pacer.publish(&ctx.a.committed_plur, new_units.max(owed));
+    if !fits_under_cap(
+        ctx.a.committed_plur.load(Ordering::SeqCst),
+        ctx.a.max_issue_plur,
+    ) {
+        // Another connection took the room in the same instant.
+        pacer.publish(&ctx.a.committed_plur, owed);
+        stop_spending(ctx, pacer, "no room for a prepayment");
+        return;
+    }
+    send_cheque(ctx, pacer, units).await;
+    // Issued now, or not sent at all: either way the figure is right
+    // again.
+    pacer.publish(&ctx.a.committed_plur, pacer.owed());
+}
+
+/// Settle debt that no cheque covers from the time-based allowance, on
+/// bee's cadence.
+///
+/// Not while a cheque is out: bee still counts the debt that cheque
+/// pays, and a refresh would settle part of it a second time. And not
+/// after a cheque that was not accepted: that debt is paid by the
+/// retry or it stays unpaid and is reported. The allowance is not a
+/// way around a payment the storer refused.
+///
+/// With a time limit. (Until 2026-12-11 there was none: a storer that
+/// opened the stream and never answered held this connection for good,
+/// and with it the end of the whole run.) After one refresh without an
+/// answer the allowance is not asked for on this connection again: what
+/// it would have settled is paid by cheque. If the storer did book the
+/// refresh, that cheque pays a little too much: its gain, not its loss.
 async fn refresh(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) {
-    let (debt, _) = pacer.mirror.snapshot();
-    let debt = debt.saturating_sub(pacer.prepaid);
-    if debt > 0 {
-        if let Ok(ok) = ant_p2p::pseudosettle::refresh_peer(&mut ctx.control, ctx.peer_id).await {
-            if ok.accepted > 0 {
-                pacer.mirror.credit(ok.accepted);
-                pacer.settled_units += ok.accepted;
-                ctx.a
-                    .refresh_units
-                    .fetch_add(ok.accepted, Ordering::Relaxed);
+    if !pacer.refresh_dead && pacer.cheques.clean() && pacer.unpaid() > 0 {
+        let answer = tokio::time::timeout(
+            REFRESH_TIMEOUT,
+            ant_p2p::pseudosettle::refresh_peer(&mut ctx.control, ctx.peer_id),
+        )
+        .await;
+        pacer.last_refresh_sent = Some(Instant::now());
+        match answer {
+            Ok(Ok(ok)) => {
+                if ok.accepted > 0 {
+                    pacer.mirror.credit(ok.accepted);
+                    pacer.refreshed = pacer.refreshed.saturating_add(ok.accepted);
+                    pacer.settled_units = pacer.settled_units.saturating_add(ok.accepted);
+                    ctx.a
+                        .refresh_units
+                        .fetch_add(ok.accepted, Ordering::Relaxed);
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                pacer.refresh_dead = true;
+                tracing::warn!(
+                    peer=%ctx.peer_id,
+                    "refresh: no answer in time; the time allowance is not used on this connection any more"
+                );
             }
         }
     }
     pacer.last_refresh = Some(Instant::now());
 }
 
-/// Measure this peer's cheque-validation latency once: build a little
-/// debt (real work — the chunks land in the store), sweep it with one
-/// cheque, then small-probe until the peer's ACK hits zero twice.
-async fn measure_lambda(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> Option<u64> {
-    let t = pacer.threshold();
-    let target = (t * 4 / 10).max(LAMBDA_PROBE_UNITS * 6);
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline && ctx.alive.load(Ordering::Relaxed) {
-        let (debt, _) = pacer.mirror.snapshot();
-        if debt >= target {
-            break;
+/// Ask the peer whether it sees any debt of ours: one small pseudosettle
+/// round trip, which bee answers with `min(asked, allowance, its view
+/// of our debt)`. Zero means it sees none.
+///
+/// A positive answer means bee saw debt that our books do not show, and
+/// took that much of the time-based allowance for it: reported, counted
+/// as refresh units, never as a confirmation. A round trip that fails
+/// is tried once more.
+async fn confirm_zero_debt(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> bool {
+    for _ in 0..2 {
+        if let Some(wait) = pacer
+            .last_refresh_sent
+            .and_then(|at| REFRESH_MIN_INTERVAL.checked_sub(at.elapsed()))
+        {
+            tokio::time::sleep(wait).await;
         }
-        let Some(addr) = ctx.a.pool.pop(ctx.a.storer.prefix) else {
-            break;
-        };
-        if ctx.a.store.contains(&addr) {
-            continue;
-        }
-        let price = Accounting::peer_price(&ctx.overlay, &addr);
-        if !pacer.mirror.try_reserve(price, t / 2) {
-            break;
-        }
-        if let Ok(chunk) = retrieve_chunk(&mut ctx.control, ctx.peer_id, addr).await {
-            pacer.mirror.apply(price);
-            let _ = ctx.a.store.put(addr, &chunk.data);
-            ctx.a
-                .direct_bytes
-                .fetch_add(chunk.data.len() as u64, Ordering::Relaxed);
-            ctx.a.direct_ok.fetch_add(1, Ordering::Relaxed);
-        } else {
-            pacer.mirror.release(price);
-            let _ = ctx.a.fallback.send(addr);
-            break;
-        }
-    }
-    let (debt, _) = pacer.mirror.snapshot();
-    if debt < LAMBDA_PROBE_UNITS * 4 {
-        return None;
-    }
-    // Let the peer's per-second refresh timestamp tick over.
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    emit(ctx, pacer, debt).await.ok()?;
-    let t0 = Instant::now();
-    let mut zero_at: Option<u64> = None;
-    while t0.elapsed() < LAMBDA_PROBE_TIMEOUT {
-        tokio::time::sleep(LAMBDA_PROBE_INTERVAL).await;
-        let Ok(accepted) = refresh_probe(&mut ctx.control, ctx.peer_id, LAMBDA_PROBE_UNITS).await
-        else {
-            continue;
-        };
-        if accepted > 0 {
-            pacer.settled_units += accepted;
-            ctx.a.refresh_units.fetch_add(accepted, Ordering::Relaxed);
-        }
-        let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match (accepted, zero_at) {
-            (0, Some(first)) => {
-                pacer.last_refresh = Some(Instant::now());
-                return Some(first);
+        let answer = tokio::time::timeout(
+            ZERO_PROBE_TIMEOUT,
+            refresh_probe(&mut ctx.control, ctx.peer_id, ZERO_PROBE_UNITS),
+        )
+        .await;
+        pacer.last_refresh_sent = Some(Instant::now());
+        match answer {
+            Ok(Ok(0)) => {
+                tracing::debug!(peer=%ctx.peer_id, "zero-debt probe: the peer sees no debt");
+                return true;
             }
-            (0, None) => zero_at = Some(ms),
-            _ => zero_at = None,
+            Ok(Ok(units)) => {
+                pacer.settled_units = pacer.settled_units.saturating_add(units);
+                ctx.a.refresh_units.fetch_add(units, Ordering::Relaxed);
+                tracing::warn!(
+                    peer=%ctx.peer_id,
+                    units,
+                    credit = pacer.prepaid,
+                    consumed = pacer.mirror.snapshot().0,
+                    "zero-debt probe: the peer saw debt that our books do not show"
+                );
+                return false;
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(peer=%ctx.peer_id, "zero-debt probe failed: {err:#}");
+            }
+            Err(_) => tracing::debug!(peer=%ctx.peer_id, "zero-debt probe: no answer"),
+        }
+        if !ctx.alive.load(Ordering::Relaxed) {
+            return false;
         }
     }
-    pacer.last_refresh = Some(Instant::now());
-    Some(LAMBDA_MAX_MS) // timeout ⇒ treat as slow, pace accordingly
+    false
 }
 
 /// The per-connection fetch + settle loop. Pulls work from the shared
 /// bucket, admits fetches under the exposure gate, refreshes on
-/// cadence, sweeps debt with full-size cheques, and finishes with a
-/// zero-debt sweep. Returns residual unsettled units.
+/// cadence, sends one cheque at a time and takes the storer's verdict
+/// on each, and finishes with a zero-debt sweep. Returns residual
+/// unsettled units: what was consumed and no accepted cheque covers.
 #[allow(clippy::too_many_lines)]
 async fn drive(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> u64 {
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut pending: Option<[u8; 32]> = None;
-    let mut spend_stop = false;
+    // Near the spend cap, with no credit left for the next chunk: this
+    // connection fetches nothing more.
+    let mut out_of_money = false;
     let mut bucket_drained = false;
     let mut finishing = false;
-    let mut sweep_attempts = 0u32;
     loop {
+        pacer.take_verdict();
         if !ctx.alive.load(Ordering::Relaxed) {
             // Peer hung up: in-flight tasks fail over on their own;
-            // whatever debt remains is unpayable now.
+            // whatever debt remains is unpayable now. The stream of a
+            // cheque that was out ended with the connection, so its
+            // verdict is in or about to be.
             while tasks.join_next().await.is_some() {}
             if let Some(addr) = pending.take() {
                 let _ = ctx.a.fallback.send(addr);
             }
-            let (debt, _) = pacer.mirror.snapshot();
-            return debt.saturating_sub(pacer.prepaid);
+            pacer.wait_verdict(Duration::from_millis(500)).await;
+            return pacer.unpaid();
         }
 
-        // Global spend-cap projection: stop FETCHING with sweep room
-        // left (a guard that blocks the final settlement strands debt).
-        if !spend_stop {
-            let (debt, reserved) = pacer.mirror.snapshot();
-            let unpaid = (debt + reserved).saturating_sub(pacer.prepaid);
-            let projected = u128::from(ctx.a.issued_plur.load(Ordering::SeqCst))
-                + u128::from(unpaid) * u128::from(pacer.rate);
-            if projected > u128::from(ctx.a.max_issue_plur) * 92 / 100 {
-                spend_stop = true;
-                tracing::info!(peer=%ctx.peer_id, "spend cap near: fetching stopped, sweeping");
+        // Spend cap, run-wide. Every connection says what it has issued
+        // and still has to pay; once the sum comes near the cap, no
+        // connection spends new money, and room is left for every final
+        // payment (a guard that blocks the final settlement strands
+        // debt). A fetch on credit sets its price aside before it goes
+        // out (see the admission below), so the connections can not
+        // owe more together than the cap has room for.
+        pacer.publish(&ctx.a.committed_plur, pacer.owed());
+        if !pacer.budget_stop {
+            if ctx.a.spend_capped.load(Ordering::Relaxed) {
+                pacer.budget_stop = true;
+            } else if room_under_cap(
+                pacer.rate,
+                ctx.a.committed_plur.load(Ordering::SeqCst),
+                ctx.a.max_issue_plur,
+            ) == 0
+            {
+                stop_spending(ctx, pacer, "issued and owed reach the cap's usable share");
             }
         }
-        let halted = spend_stop || ctx.a.wind_down.load(Ordering::Relaxed);
+        // A storer that can't be paid is not used.
+        let halted = ctx.a.wind_down.load(Ordering::Relaxed) || pacer.cheques.gave_up();
         if halted {
             if let Some(addr) = pending.take() {
                 let _ = ctx.a.fallback.send(addr);
@@ -1514,7 +2071,7 @@ async fn drive(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> u64 {
         }
 
         // Admit new fetches.
-        while !finishing && !halted && tasks.len() < ctx.a.pipeline {
+        while !finishing && !halted && !out_of_money && tasks.len() < ctx.a.pipeline {
             let popped = pending
                 .take()
                 .or_else(|| ctx.a.pool.pop(ctx.a.storer.prefix));
@@ -1531,6 +2088,27 @@ async fn drive(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> u64 {
             if !pacer.admit(price) {
                 pending = Some(addr);
                 break;
+            }
+            // A fetch on credit is money to pay later: it is set aside
+            // under the spend cap before the fetch goes out. If it does
+            // not fit with what every other connection owes, the fetch
+            // is not made. (Near the cap `admit` lets through only what
+            // accepted credit covers: nothing to set aside.)
+            if !pacer.budget_stop {
+                let before = pacer.published;
+                pacer.publish(&ctx.a.committed_plur, pacer.owed());
+                if pacer.published > before
+                    && !fits_under_cap(
+                        ctx.a.committed_plur.load(Ordering::SeqCst),
+                        ctx.a.max_issue_plur,
+                    )
+                {
+                    pacer.mirror.release(price);
+                    pacer.publish(&ctx.a.committed_plur, pacer.owed());
+                    stop_spending(ctx, pacer, "no room for a fetch on credit");
+                    pending = Some(addr);
+                    break;
+                }
             }
             let mut c = ctx.control.clone();
             let peer_id = ctx.peer_id;
@@ -1553,68 +2131,113 @@ async fn drive(ctx: &mut ConnCtx<'_>, pacer: &mut Pacer) -> u64 {
         }
         while tasks.try_join_next().is_some() {}
 
-        // Settle: refresh cadence, then cheque policy.
+        // Near the cap a chunk that accepted credit does not cover is
+        // not fetched. Once nothing can change that (no cheque out whose
+        // accept would be credit, none that was refused and is to be
+        // sent again, no fetch in flight whose failure would give its
+        // reservation back), the chunk goes to the fallback and this
+        // connection has done its part of the bucket.
+        if pacer.budget_stop
+            && !out_of_money
+            && pending.is_some()
+            && tasks.is_empty()
+            && !pacer.cheques.busy()
+            && !pacer.cheques.retry_pending()
+        {
+            if let Some(addr) = pending.take() {
+                let _ = ctx.a.fallback.send(addr);
+            }
+            out_of_money = true;
+            tracing::debug!(peer=%ctx.peer_id, "spend cap near: no credit for the next chunk, fetching stopped");
+        }
+
+        // Settle: refresh cadence, then cheque policy. One cheque at a
+        // time: the next goes out once the verdict on the last is in.
         if pacer
             .last_refresh
             .is_none_or(|at| at.elapsed() >= REFRESH_MIN_INTERVAL)
         {
             refresh(ctx, pacer).await;
         }
-        let (debt, _) = pacer.mirror.snapshot();
+        let (debt, in_flight) = pacer.mirror.snapshot();
         let t = pacer.threshold();
-        let cheque_due = pacer
-            .last_cheque
-            .is_none_or(|at| at.elapsed() >= CHEQUE_MIN_INTERVAL);
-        if ctx.a.prepay && !finishing && !halted {
-            // Prepay/top-up toward: consumed + min(remaining work, one
-            // slice). Converges to the exact consumed amount as the
-            // bucket drains, so residue at close is ≈ 0.
-            let slice = pacer.avg_price.saturating_mul(PREPAY_SLICE_CHUNKS);
-            let remaining = (ctx.a.pool.remaining(ctx.a.storer.prefix)
-                + tasks.len()
-                + usize::from(pending.is_some())) as u64
-                * pacer.avg_price;
-            let desired = debt + remaining.min(slice);
-            if cheque_due
-                && desired > pacer.prepaid + pacer.avg_price.saturating_mul(PREPAY_TOPUP_MIN_CHUNKS)
-            {
-                let units = desired - pacer.prepaid;
-                if let Err(err) = emit_prepay(ctx, pacer, units).await {
-                    tracing::debug!(peer=%ctx.peer_id, "prepay emit failed: {err}");
-                }
+        let cheque_due = pacer.cheques.ready()
+            && pacer
+                .last_cheque
+                .is_none_or(|at| at.elapsed() >= CHEQUE_MIN_INTERVAL);
+        if ctx.a.prepay && !finishing && !halted && !pacer.budget_stop {
+            // Prepay/top-up toward: consumed + what is in sight, each
+            // chunk at this storer's price for it. In sight are the
+            // fetches in flight (the mirror's reserved units), the chunk
+            // the gate holds back, and the next chunks of the bucket: at
+            // most one slice, and only this connection's share if others
+            // work the bucket too. Converges to the exact consumed
+            // amount as the bucket drains, so nothing is left over at
+            // close.
+            let held_back = pending.map_or(0, |addr| Accounting::peer_price(&ctx.overlay, &addr));
+            let prefix = ctx.a.storer.prefix;
+            let ahead =
+                ctx.a
+                    .pool
+                    .price_ahead(prefix, prepay_horizon(&ctx.a.pool, prefix), &ctx.overlay);
+            let desired = debt
+                .saturating_add(in_flight)
+                .saturating_add(held_back)
+                .saturating_add(ahead);
+            let units = top_up_units(desired, pacer.prepaid, pacer.avg_price, pending.is_some());
+            if cheque_due {
+                send_prepay(ctx, pacer, units).await;
             }
         } else {
             let unpaid = debt.saturating_sub(pacer.prepaid);
+            // A cheque that was not accepted is money issued already, and
+            // any payment now is that cheque again, in full (a cheque
+            // never goes below what is issued). So while a chunk waits
+            // for credit, the retry goes out whatever is owed, and the
+            // credit it brings is used: near the cap it is the only
+            // credit left to fetch with. (Until 2026-12-11 the connection
+            // gave its chunk away first, then paid the whole refused
+            // prepayment for the few chunks it had fetched.)
+            let again = pacer.cheques.retry_units();
+            let retry_for_work = again > 0 && pending.is_some() && !finishing && !halted;
             let want = if finishing || halted {
-                unpaid > 0 && cheque_due
+                unpaid > 0
             } else {
-                unpaid >= t / 5 && cheque_due
+                unpaid >= t / 5 || retry_for_work
             };
-            if want {
-                if let Err(err) = emit(ctx, pacer, unpaid).await {
-                    tracing::debug!(peer=%ctx.peer_id, "cheque emit failed: {err}");
-                    if finishing {
-                        sweep_attempts += 1;
-                        if sweep_attempts >= 3 {
-                            let (residual, _) = pacer.mirror.snapshot();
-                            let residual = residual.saturating_sub(pacer.prepaid);
-                            tracing::warn!(peer=%ctx.peer_id, residual, "final sweep failed");
-                            return residual;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
+            if want && cheque_due {
+                let units = if retry_for_work {
+                    unpaid.max(again)
+                } else {
+                    unpaid
+                };
+                send_cheque(ctx, pacer, units).await;
             }
         }
 
         // Phase transitions.
-        if !finishing && pending.is_none() && tasks.is_empty() && (bucket_drained || halted) {
+        if !finishing
+            && pending.is_none()
+            && tasks.is_empty()
+            && (bucket_drained || halted || out_of_money)
+        {
             finishing = true;
         }
-        if finishing && tasks.is_empty() {
-            let (debt, _) = pacer.mirror.snapshot();
-            if debt.saturating_sub(pacer.prepaid) == 0 {
+        // Done once no fetch and no cheque is out, and either nothing
+        // is owed or paying has stopped: the storer left too many
+        // cheques without an accept, or our own spend cap refused them.
+        if finishing && tasks.is_empty() && !pacer.cheques.busy() {
+            let unpaid = pacer.unpaid();
+            if unpaid == 0 {
                 return 0;
+            }
+            if pacer.cheques.gave_up() {
+                tracing::warn!(
+                    peer=%ctx.peer_id,
+                    residual = unpaid,
+                    "final sweep failed: no cheque for it was accepted, or none fitted under the spend cap"
+                );
+                return unpaid;
             }
         }
         tokio::time::sleep(TICK).await;
@@ -1629,59 +2252,449 @@ mod tests {
         watch::channel(None).1
     }
 
+    fn peer() -> PeerId {
+        PeerId::random()
+    }
+
     /// Bee zeroes balance and surplus at every connect: a new connection
-    /// must start with no credit and whatever λ we have on file.
+    /// must start with no credit.
     #[test]
     fn a_new_connection_starts_with_no_credit() {
-        let p = Pacer::start(threshold_feed(), Some(1_210), None);
+        let p = Pacer::start(threshold_feed(), peer(), None);
         assert_eq!(p.prepaid, 0);
-        assert_eq!(p.lambda_ms, 1_210);
         assert_eq!(p.mirror.snapshot(), (0, 0));
-
-        let unknown = Pacer::start(threshold_feed(), None, None);
-        assert_eq!((unknown.prepaid, unknown.lambda_ms), (0, DEFAULT_LAMBDA_MS));
+        assert_eq!(p.unpaid(), 0);
+        assert!(p.cheques.clean());
     }
 
     /// A connection that never closed still holds what it had not
-    /// consumed, and its own measured λ wins over the one on file.
+    /// consumed.
     #[test]
     fn a_warm_connection_keeps_its_own_credit() {
-        let warm = Warm {
-            lambda_ms: 900,
-            surplus_units: 4_600_000,
-        };
-        let p = Pacer::start(threshold_feed(), Some(1_210), Some(warm));
+        let p = Pacer::start(threshold_feed(), peer(), Some(4_600_000));
         assert_eq!(p.prepaid, 4_600_000);
-        assert_eq!(p.lambda_ms, 900);
+    }
+
+    /// Fill `p`'s mirror with `units` of consumption.
+    fn consume(p: &Pacer, units: u64) {
+        assert!(p.mirror.try_reserve(units, u64::MAX));
+        p.mirror.apply(units);
+    }
+
+    /// The gate with no credit: the payment threshold and 5% is all a
+    /// connection may run up.
+    #[test]
+    fn without_credit_the_gate_is_the_threshold() {
+        let mut p = Pacer::start(threshold_feed(), peer(), None);
+        let limit = DEFAULT_THRESHOLD * 105 / 100;
+        consume(&p, limit - 10);
+        assert!(p.admit(10));
+        assert!(!p.admit(1), "the threshold is used up");
+    }
+
+    /// A cheque is credit from the storer's accept on, not from its
+    /// write: until the accept, bee counts the old debt.
+    #[tokio::test]
+    async fn a_cheque_is_credit_only_once_the_storer_accepted_it() {
+        let mut p = Pacer::start(threshold_feed(), peer(), None);
+        let limit = DEFAULT_THRESHOLD * 105 / 100;
+        consume(&p, limit);
+        assert!(!p.admit(1));
+
+        // A prepay for 5M units is written, and the storer's answer is
+        // still to come.
+        let (answer, storer) = tokio::sync::oneshot::channel::<Result<(), &'static str>>();
+        p.cheques.put_out_for_test(
+            5_000_000,
+            async move { storer.await.unwrap_or(Err("gone")) },
+        );
+        p.take_verdict();
+        assert_eq!(p.prepaid, 0, "written is not accepted");
+        assert!(
+            !p.admit(1),
+            "no fetching on credit the storer has not given"
+        );
+        assert_eq!(p.unpaid(), limit);
+
+        // The storer accepts.
+        answer.send(Ok(())).unwrap();
+        p.wait_verdict(Duration::from_secs(5)).await;
+        assert_eq!(p.prepaid, 5_000_000);
+        assert_eq!(p.settled_units, 5_000_000);
+        assert_eq!(p.unpaid(), 0);
+        assert!(p.admit(230_000));
+        assert!(p.cheques.clean());
+    }
+
+    /// A refused cheque stays in what the run has issued, and its retry
+    /// adds nothing to that. What it was to pay must not count as money
+    /// still to find: the same room under the cap would be taken twice,
+    /// and the cap's flag could go up for a run that has room.
+    #[tokio::test]
+    async fn what_a_refused_cheque_was_to_pay_is_not_owed_a_second_time() {
+        let mut p = Pacer::start(threshold_feed(), peer(), None);
+        consume(&p, 1_250_000);
+        assert_eq!(p.owed(), 1_250_000);
+
+        // A prepayment of 26.8M units goes out and is refused.
+        p.cheques
+            .put_out_for_test(26_800_000, async { Err::<(), _>("reset") });
+        assert_eq!(p.owed(), 0, "the cheque that is out pays it");
+        p.wait_verdict(Duration::from_secs(5)).await;
+        assert_eq!(p.prepaid, 0);
+        assert!(p.cheques.retry_pending());
+        assert_eq!(p.owed(), 0, "its retry pays it, with money issued already");
+        let shared = AtomicU64::new(0);
+        p.publish(&shared, p.owed());
+        assert_eq!(
+            shared.load(Ordering::SeqCst),
+            26_800_000 * 100,
+            "the refused cheque, once"
+        );
+
+        // What goes beyond the refused cheque is owed.
+        consume(&p, 26_000_000);
+        assert_eq!(p.owed(), 27_250_000 - 26_800_000);
+    }
+
+    /// Once the paying has stopped no retry will come: what was
+    /// consumed is owed, and is reported as unpaid.
+    #[tokio::test]
+    async fn after_the_paying_has_stopped_the_debt_is_owed_again() {
+        let mut p = Pacer::start(threshold_feed(), peer(), None);
+        consume(&p, 1_250_000);
+        for _ in 0..3 {
+            p.cheques
+                .put_out_for_test(26_800_000, async { Err::<(), _>("reset") });
+            p.wait_verdict(Duration::from_secs(5)).await;
+        }
+        assert!(p.cheques.gave_up());
+        assert_eq!(p.owed(), 1_250_000);
+        assert_eq!(p.unpaid(), 1_250_000);
+    }
+
+    /// A run whose cap is used up (a later `--repeat` iteration, an
+    /// empty chequebook) dials nobody.
+    #[test]
+    fn a_cap_without_room_for_one_chunk_buys_nothing() {
+        assert!(!cap_buys_a_chunk(0));
+        // 92% of 20e9 PLUR is 184,000 units: less than one chunk.
+        assert!(!cap_buys_a_chunk(20_000_000_000));
+        // 92% of 25e9 PLUR is 230,000 units: one chunk.
+        assert!(cap_buys_a_chunk(25_000_000_000));
+        assert!(cap_buys_a_chunk(168_000_000_000));
+    }
+
+    /// A chunk list that names an address twice, and one that names
+    /// what the store already holds.
+    #[test]
+    fn each_address_is_needed_once_and_not_if_it_is_stored() {
+        let dir = std::env::temp_dir().join(format!("ds-needed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChunkStore::open(&dir.join("chunks")).unwrap();
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        store.put(a, b"chunk-a").unwrap();
+        assert_eq!(
+            still_needed(vec![a, b, b, c, a, b], &store),
+            (3, vec![b, c])
+        );
+        assert_eq!(still_needed(vec![a, a], &store), (1, Vec::new()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn opening_prepay_is_sized_to_the_work() {
+    fn the_chequebooks_room_is_what_it_can_pay_less_what_it_promised() {
+        let u = |n: u64| U256::from(n);
+        assert_eq!(chequebook_room(u(500), u(354)), 146);
+        assert_eq!(chequebook_room(u(500), u(500)), 0);
+        assert_eq!(chequebook_room(u(500), u(900)), 0, "over-issued already");
+        assert_eq!(chequebook_room(U256::MAX, u(0)), u64::MAX);
+    }
+
+    /// A refused cheque is not credit: the debt stays, the gate stays
+    /// shut, and the connection is not one to reuse.
+    #[tokio::test]
+    async fn a_refused_cheque_is_not_credit() {
+        let mut p = Pacer::start(threshold_feed(), peer(), None);
+        let limit = DEFAULT_THRESHOLD * 105 / 100;
+        consume(&p, limit);
+        p.cheques
+            .put_out_for_test(5_000_000, async { Err::<(), _>("reset") });
+        p.wait_verdict(Duration::from_secs(5)).await;
+        assert_eq!(p.prepaid, 0);
+        assert_eq!(p.settled_units, 0);
+        assert_eq!(p.unpaid(), limit);
+        assert!(!p.admit(1));
+        assert!(!p.cheques.clean());
+        assert!(!p.cheque_unanswered);
+    }
+
+    #[test]
+    fn the_pool_prices_the_work_in_sight_for_one_storer() {
+        // A storer whose address starts with 0x10: bucket of three
+        // chunks at proximity 12, 8 and 16 to it.
+        let storer = [0x10u8; 32];
+        let near = {
+            let mut a = [0x10u8; 32];
+            a[1] = 0x18; // differs at bit 12
+            a
+        };
+        let far = {
+            let mut a = [0x10u8; 32];
+            a[1] = 0x90; // differs at bit 8
+            a
+        };
+        let nearest = {
+            let mut a = [0x10u8; 32];
+            a[2] = 0x90; // differs at bit 16
+            a
+        };
+        let price = |addr: &[u8; 32]| Accounting::peer_price(&storer, addr);
+        assert_eq!(price(&near), 200_000);
+        assert_eq!(price(&far), 240_000);
+        assert_eq!(price(&nearest), 160_000);
+        let pool = WorkPool::new(HashMap::from([(7u64, vec![near, far, nearest])]));
+        // All of it, and no more than there is.
+        assert_eq!(pool.price_ahead(7, 250, &storer), 600_000);
+        assert_eq!(pool.price_ahead(7, 3, &storer), 600_000);
+        // The next chunks are the ones `pop` hands out first.
+        assert_eq!(pool.price_ahead(7, 1, &storer), 160_000);
+        assert_eq!(pool.price_ahead(7, 2, &storer), 400_000);
+        assert_eq!(pool.pop(7), Some(nearest));
+        assert_eq!(pool.price_ahead(7, 250, &storer), 440_000);
+        // Nothing in sight: nothing to prepay.
+        assert_eq!(pool.price_ahead(7, 0, &storer), 0);
+        assert_eq!(pool.price_ahead(8, 250, &storer), 0);
+        // Another storer pays its own price for the same chunks.
+        let other = [0x18u8; 32];
+        assert_ne!(
+            pool.price_ahead(7, 250, &other),
+            pool.price_ahead(7, 250, &storer)
+        );
+    }
+
+    #[test]
+    fn opening_prepay_is_what_the_work_in_sight_costs() {
         let price = DEFAULT_CHUNK_PRICE;
         // Nothing to do, nothing to pay.
         assert_eq!(opening_prepay_units(0, 0, price), 0);
-        // A small bucket: exactly its chunks, not a fixed slice.
-        assert_eq!(opening_prepay_units(1, 0, price), price);
-        assert_eq!(opening_prepay_units(2, 0, price), 2 * price);
-        // A big bucket: one slice, the drive loop tops up from there.
-        assert_eq!(opening_prepay_units(250, 0, price), 250 * price);
-        assert_eq!(opening_prepay_units(100_000, 0, price), 250 * price);
-        assert_eq!(opening_prepay_units(usize::MAX, 0, u64::MAX), u64::MAX);
+        // A connection that holds no credit pays for the work in sight
+        // to the unit: here two chunks, at 210,000 and 220,000.
+        assert_eq!(opening_prepay_units(430_000, 0, price), 430_000);
+        // The slice is cut where the work is priced (`price_ahead`).
+        assert_eq!(opening_prepay_units(u64::MAX, 0, u64::MAX), u64::MAX);
     }
 
     #[test]
     fn opening_prepay_counts_what_a_warm_connection_holds() {
         let price = DEFAULT_CHUNK_PRICE;
         // Enough already: no cheque.
-        assert_eq!(opening_prepay_units(40, 40 * price, price), 0);
-        assert_eq!(opening_prepay_units(40, 90 * price, price), 0);
+        assert_eq!(opening_prepay_units(40 * price, 40 * price, price), 0);
+        assert_eq!(opening_prepay_units(40 * price, 90 * price, price), 0);
         // Short by ten chunks or less: left to the drive loop and the
         // final sweep rather than a dust cheque.
-        assert_eq!(opening_prepay_units(40, 30 * price, price), 0);
-        assert_eq!(opening_prepay_units(40, 39 * price, price), 0);
+        assert_eq!(opening_prepay_units(40 * price, 30 * price, price), 0);
+        assert_eq!(opening_prepay_units(40 * price, 39 * price, price), 0);
         // Short by more: pay the difference only.
-        assert_eq!(opening_prepay_units(40, 29 * price, price), 11 * price);
-        assert_eq!(opening_prepay_units(1_000, 30 * price, price), 220 * price);
+        assert_eq!(
+            opening_prepay_units(40 * price, 29 * price, price),
+            11 * price
+        );
+        assert_eq!(
+            opening_prepay_units(250 * price, 30 * price, price),
+            220 * price
+        );
+    }
+
+    #[test]
+    fn a_top_up_is_no_dust_cheque_unless_a_chunk_is_held_back() {
+        let price = DEFAULT_CHUNK_PRICE;
+        // Covered: nothing to send, held back or not.
+        assert_eq!(top_up_units(40 * price, 40 * price, price, false), 0);
+        assert_eq!(top_up_units(40 * price, 50 * price, price, true), 0);
+        // Short by ten chunks or less: left to the final sweep.
+        assert_eq!(top_up_units(40 * price, 30 * price, price, false), 0);
+        assert_eq!(top_up_units(8 * price, 0, price, false), 0);
+        // The same shortfall with a chunk held back by the gate: the
+        // sweep is out of reach, so the credit has to come now. (A
+        // bucket of eight whose opening prepay was refused.)
+        assert_eq!(top_up_units(8 * price, 0, price, true), 8 * price);
+        assert_eq!(
+            top_up_units(40 * price, 30 * price, price, true),
+            10 * price
+        );
+        // Short by more: the difference.
+        assert_eq!(
+            top_up_units(40 * price, 29 * price, price, false),
+            11 * price
+        );
+    }
+
+    #[test]
+    fn a_shared_bucket_is_prepaid_by_shares() {
+        let chunk = |i: u8| {
+            let mut a = [0u8; 32];
+            a[31] = i;
+            a
+        };
+        let pool = Arc::new(WorkPool::new(HashMap::from([
+            (7u64, (0..5).map(chunk).collect::<Vec<_>>()),
+            (8u64, (0u8..=255).chain(0u8..44).map(chunk).collect()),
+        ])));
+        // Nobody at work yet, or one connection alone: all that remains.
+        assert_eq!(pool.share_chunks(7), 5);
+        let first = WorkPool::join(&pool, 7);
+        assert_eq!(pool.share_chunks(7), 5);
+        assert_eq!(prepay_horizon(&pool, 7), 5);
+        // A second joins: half each, rounded up. Another bucket is not
+        // touched by it.
+        let second = WorkPool::join(&pool, 7);
+        assert_eq!(pool.share_chunks(7), 3);
+        assert_eq!(pool.share_chunks(8), 300);
+        // The share follows the pile as it drains.
+        assert!(pool.pop(7).is_some());
+        assert_eq!(pool.share_chunks(7), 2);
+        // One leaves: the other has the rest to itself again.
+        drop(second);
+        assert_eq!(pool.share_chunks(7), 4);
+        drop(first);
+        assert_eq!(pool.share_chunks(7), 4);
+        // A slice is the most that is prepaid ahead, shared or not.
+        assert_eq!(prepay_horizon(&pool, 8), PREPAY_SLICE_CHUNKS);
+        let _a = WorkPool::join(&pool, 8);
+        let _b = WorkPool::join(&pool, 8);
+        assert_eq!(prepay_horizon(&pool, 8), 150);
+        // An empty or unknown bucket: nothing ahead.
+        assert_eq!(pool.share_chunks(9), 0);
+        assert_eq!(prepay_horizon(&pool, 9), 0);
+    }
+
+    #[test]
+    fn the_spend_cap_keeps_room_for_what_is_still_owed() {
+        let rate = 100_000;
+        let cap = 1_000_000_000_000; // 0.0001 xBZZ = 10,000,000 units
+                                     // Nothing issued, nothing owed: 92% of the cap is usable.
+        assert_eq!(room_under_cap(rate, 0, cap), 9_200_000);
+        // What the run is committed to (issued, or still to pay) comes
+        // off it.
+        assert_eq!(room_under_cap(rate, 600_000_000_000, cap), 3_200_000);
+        // At the usable share, and beyond it: no room.
+        assert_eq!(room_under_cap(rate, 920_000_000_000, cap), 0);
+        assert_eq!(room_under_cap(rate, 2 * cap, cap), 0);
+        // A zero rate must not divide by zero.
+        assert_eq!(room_under_cap(0, 0, cap), 920_000_000_000);
+    }
+
+    #[test]
+    fn issued_and_owed_together_must_fit_the_usable_share() {
+        let cap = 1_000_000_000_000;
+        assert!(fits_under_cap(0, cap));
+        assert!(fits_under_cap(920_000_000_000, cap));
+        assert!(!fits_under_cap(920_000_000_001, cap));
+        assert!(!fits_under_cap(cap, cap));
+        // A cap of zero has room for nothing.
+        assert!(fits_under_cap(0, 0));
+        assert!(!fits_under_cap(1, 0));
+    }
+
+    #[test]
+    fn what_a_connection_owes_is_net_of_credit_and_of_the_cheque_out() {
+        let price = DEFAULT_CHUNK_PRICE;
+        // Three chunks consumed, one in flight, credit for one.
+        let mut p = Pacer::start(threshold_feed(), peer(), Some(price));
+        for _ in 0..4 {
+            assert!(p.admit(price));
+        }
+        for _ in 0..3 {
+            p.mirror.apply(price);
+        }
+        assert_eq!(p.mirror.snapshot(), (3 * price, price));
+        assert_eq!(p.owed(), 3 * price);
+        assert_eq!(p.unpaid(), 2 * price, "in flight is not consumed yet");
+    }
+
+    #[test]
+    fn a_prepayment_is_cut_to_the_room_or_left_out() {
+        let price = DEFAULT_CHUNK_PRICE;
+        // Room for all of it.
+        assert_eq!(prepay_within(50 * price, 50 * price, price), 50 * price);
+        assert_eq!(prepay_within(50 * price, u64::MAX, price), 50 * price);
+        // Short, but what fits is worth a cheque: that much.
+        assert_eq!(prepay_within(50 * price, 20 * price, price), 20 * price);
+        assert_eq!(prepay_within(50 * price, 10 * price, price), 10 * price);
+        // Short, and what fits is dust: nothing.
+        assert_eq!(prepay_within(50 * price, 10 * price - 1, price), 0);
+        assert_eq!(prepay_within(2 * price, price, price), 0);
+        assert_eq!(prepay_within(50 * price, 0, price), 0);
+        // A small bucket that fits is paid in full, however small.
+        assert_eq!(prepay_within(2 * price, 2 * price, price), 2 * price);
+    }
+
+    #[test]
+    fn a_connection_reports_what_it_still_owes_to_the_run() {
+        let shared = AtomicU64::new(0);
+        let mut a = Pacer::start(threshold_feed(), peer(), None);
+        let mut b = Pacer::start(threshold_feed(), peer(), None);
+        a.publish(&shared, 300_000);
+        b.publish(&shared, 100_000);
+        assert_eq!(
+            shared.load(Ordering::Relaxed),
+            400_000 * DEFAULT_RATE,
+            "the sum over the connections, in PLUR"
+        );
+        // It replaces its own last figure, up or down.
+        a.publish(&shared, 50_000);
+        assert_eq!(shared.load(Ordering::Relaxed), 150_000 * DEFAULT_RATE);
+        // A connection that issued nothing and ends takes its part out.
+        a.publish(&shared, 0);
+        b.publish(&shared, 0);
+        assert_eq!(shared.load(Ordering::Relaxed), 0);
+    }
+
+    /// The moment a debt becomes a cheque must not show as more money
+    /// (which would stop the run early) or as less (which would let
+    /// another connection take room that is gone).
+    #[tokio::test]
+    async fn paying_a_debt_leaves_the_runs_commitment_as_it_was() {
+        let shared = AtomicU64::new(0);
+        let price = DEFAULT_CHUNK_PRICE;
+        let mut p = Pacer::start(threshold_feed(), peer(), None);
+        // The test cheque below is issued at 100 PLUR a unit.
+        p.rate = 100;
+        for _ in 0..3 {
+            assert!(p.admit(price));
+            p.mirror.apply(price);
+        }
+        p.publish(&shared, p.owed());
+        let owing = shared.load(Ordering::Relaxed);
+        assert_eq!(owing, 3 * price * 100);
+
+        // The cheque for it goes out: issued now, and no longer owed.
+        p.cheques
+            .put_out_for_test(3 * price, std::future::pending::<Result<(), String>>());
+        assert_eq!(p.owed(), 0);
+        assert_eq!(p.issued_plur(), 3 * price * 100);
+        p.publish(&shared, p.owed());
+        assert_eq!(shared.load(Ordering::Relaxed), owing);
+
+        // The connection ends: what it issued stays spent.
+        p.publish(&shared, 0);
+        assert_eq!(shared.load(Ordering::Relaxed), owing);
+    }
+
+    #[test]
+    fn near_the_spend_cap_only_accepted_credit_buys_a_fetch() {
+        let price = DEFAULT_CHUNK_PRICE;
+        // No credit: the threshold's credit line is not used any more.
+        let mut broke = Pacer::start(threshold_feed(), peer(), None);
+        broke.budget_stop = true;
+        assert!(!broke.admit(price));
+        // Credit for two chunks is used up, and no third chunk follows.
+        let mut paid = Pacer::start(threshold_feed(), peer(), Some(2 * price));
+        paid.budget_stop = true;
+        assert!(paid.admit(price));
+        assert!(paid.admit(price));
+        assert!(!paid.admit(price));
     }
 
     #[test]

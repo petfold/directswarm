@@ -16,7 +16,7 @@ ds-core = { path = "../ds-core" }
 ds-net = { path = "../ds-net" }
 hex = "0.4.3"
 libp2p = { version = "0.56.0", default-features = false }
-tokio = { version = "1.44.2", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.44.2", features = ["macros", "rt-multi-thread", "signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
